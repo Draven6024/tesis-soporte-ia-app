@@ -1,0 +1,44 @@
+
+# Variables de entorno y credenciales
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+service-account*.json
+
+# Instrucciones y contexto privado de agentes
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+CONTEXTO_GENERAL_TESIS.md
+.claude/
+.codex/
+.agents/
+.agent/
+.agent-workspace/
+skills/
+prompts/
+private/
+contexto-privado/
+documentacion-interna/
+
+# Archivos de configuración local
+.vscode/
+.idea/
+*.local
+
+# Dependencias
+node_modules/
+.venv/
+venv/
+__pycache__/
+
+# Archivos generados
+dist/
+build/
+coverage/
+*.log
+.DS_Store
+Thumbs.db
