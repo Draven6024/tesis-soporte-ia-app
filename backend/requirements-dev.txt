@@ -1,0 +1,6 @@
+# Dependencias de desarrollo: las de la aplicación más las de pruebas.
+# Las pruebas asíncronas usan el plugin de pytest que ya incluye AnyIO,
+# una dependencia de FastAPI y HTTPX. No hace falta instalar otro paquete.
+-r requirements.txt
+pytest==9.2.0
+httpx==0.29.0
