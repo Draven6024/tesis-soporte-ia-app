@@ -13,6 +13,9 @@ CLAUDE.md
 AGENTS.md
 GEMINI.md
 CONTEXTO_GENERAL_TESIS.md
+CONTEXTO_GENERAL_TESIS*.md
+ESTADO_DESARROLLO.md
+backups-contexto/
 .claude/
 .codex/
 .agents/
