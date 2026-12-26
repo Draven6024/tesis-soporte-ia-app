@@ -1,15 +1,33 @@
-"""Ciclo completo de la primera migración, solo en la base de pruebas."""
+"""Ciclo completo de las migraciones, solo en la base de pruebas."""
 
 import pytest
 from alembic import command
+from integrity_tools import delete_all_rows, insert
 from migration_tools import alembic_config
 from sqlalchemy import Engine, event, text
 
 from app.db.base import Base
 
-REVISION = "eb1c3daade37"
+# En el orden en que se aplican, con las tablas que crea cada una.
+MIGRATIONS = {
+    "eb1c3daade37": {
+        "empresa_proveedora",
+        "cliente_empresarial",
+        "ruc",
+        "direccion_ruc",
+    },
+    "482660cb444d": {
+        "usuario",
+        "usuario_direccion",
+        "historial_contrasena",
+        "token_recuperacion",
+        "sesion_usuario",
+    },
+    "6986b7ea07e2": {"permiso_rol", "registro_actividad"},
+}
+HEAD = list(MIGRATIONS)[-1]
 CONTROL_TABLE = "alembic_version"
-TABLES = {"empresa_proveedora", "cliente_empresarial", "ruc", "direccion_ruc"}
+ORGANIZATIONS = MIGRATIONS["eb1c3daade37"]
 
 
 def rows(engine, query):
@@ -63,11 +81,97 @@ def test_upgrade_downgrade_upgrade(migrated_engine, database_settings, identitie
         command.upgrade(config, "head")
 
     assert functional_objects(migrated_engine) == before
-    assert {name for name, kind in before if kind == "r"} == TABLES
-    assert current_revisions(migrated_engine) == [REVISION]
+    assert {name for name, kind in before if kind == "r"} == set().union(
+        *MIGRATIONS.values()
+    )
+    assert current_revisions(migrated_engine) == [HEAD]
     # Una conexión propia de Alembic para retroceder y otra para avanzar.
     assert len(identities) >= 2
     assert set(identities) == {("soporte_test", "soporte_test_app")}
+
+
+def full_structure(engine):
+    """Columnas, reglas, índices y permisos de cada tabla."""
+    in_public = "relnamespace = 'public'::regnamespace"
+    return {
+        "columnas": rows(
+            engine,
+            "SELECT attrelid::regclass::text, attnum, attname::text,"
+            " format_type(atttypid, atttypmod), attnotnull, attidentity::text,"
+            " pg_get_expr(adbin, adrelid) FROM pg_attribute"
+            " JOIN pg_class ON pg_class.oid = attrelid"
+            " LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum"
+            f" WHERE {in_public} AND relkind = 'r' AND attnum > 0"
+            " AND NOT attisdropped ORDER BY 1, 2",
+        ),
+        "reglas": rows(
+            engine,
+            "SELECT conrelid::regclass::text, conname::text, pg_get_constraintdef(oid)"
+            " FROM pg_constraint WHERE connamespace = 'public'::regnamespace"
+            " ORDER BY 1, 2",
+        ),
+        "índices": rows(
+            engine,
+            "SELECT indexname::text, indexdef FROM pg_indexes"
+            " WHERE schemaname = 'public' ORDER BY 1",
+        ),
+        "permisos": rows(
+            engine,
+            f"SELECT relname::text, relacl::text FROM pg_class WHERE {in_public}"
+            " ORDER BY 1",
+        ),
+    }
+
+
+def test_each_migration_can_be_undone(migrated_engine, database_settings):
+    config = alembic_config(database_settings)
+    going_up, going_down = {}, {}
+
+    try:
+        command.downgrade(config, "base")
+        for revision in MIGRATIONS:
+            command.upgrade(config, revision)
+            going_up[revision] = full_structure(migrated_engine)
+        for revision in reversed(MIGRATIONS):
+            command.downgrade(config, revision)
+            going_down[revision] = full_structure(migrated_engine)
+    finally:
+        command.upgrade(config, "head")
+
+    # Retroceder deja la base igual que antes de avanzar, en cada paso.
+    assert going_down == going_up
+    # Volver a avanzar da el mismo resultado.
+    assert full_structure(migrated_engine) == going_up[HEAD]
+
+
+def test_new_migrations_keep_existing_organizations(
+    migrated_engine, database_settings, database_lock
+):
+    config = alembic_config(database_settings)
+    query = (
+        "SELECT r.numero_ruc, d.direccion FROM ruc r"
+        " JOIN direccion_ruc d ON d.ruc_id = r.id"
+    )
+
+    try:
+        command.downgrade(config, "eb1c3daade37")
+        with migrated_engine.begin() as connection:
+            provider = insert(connection, "empresa_proveedora")
+            owner = {"empresa_proveedora_id": provider}
+            client = insert(connection, "cliente_empresarial", **owner)
+            ruc = insert(connection, "ruc", **owner, cliente_empresarial_id=client)
+            insert(connection, "direccion_ruc", ruc_id=ruc)
+        before = rows(migrated_engine, query)
+
+        command.upgrade(config, "head")
+        assert len(before) == 1 and rows(migrated_engine, query) == before
+
+        command.downgrade(config, "eb1c3daade37")
+        assert rows(migrated_engine, query) == before
+    finally:
+        command.upgrade(config, "head")
+        if not database_lock.lost:
+            delete_all_rows(migrated_engine)
 
 
 def test_models_match_the_migrated_schema(migrated_engine, database_settings):
@@ -101,7 +205,7 @@ def test_column_types_and_defaults(migrated_engine):
     )
     columns = {(row[0], row[1]): tuple(row[2:]) for row in rows(migrated_engine, query)}
 
-    for table in TABLES:
+    for table in ORGANIZATIONS:
         assert columns[table, "id"] == ("bigint", None, "ALWAYS")
         assert columns[table, "estado"] == ("boolean", "true", None)
         assert columns[table, "fecha_registro"] == (

@@ -7,68 +7,40 @@ Que un cliente tenga al menos un RUC, y un RUC una dirección, NO lo garantiza l
 será tarea del backend.
 """
 
-from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from integrity_tools import (
+    CHECK,
+    FOREIGN_KEY,
+    GENERATED_ALWAYS,
+    NO_PERMISSION,
+    NOT_NULL,
+    RESTRICT,
+    RUC_A,
+    RUC_B,
+    RUC_X,
+    TOO_LONG,
+    UNIQUE,
+    VALID,
+    delete_all_rows,
+    insert,
+    rejected,
+)
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.models import ClienteEmpresarial, DireccionRuc, EmpresaProveedora, Ruc
 
-# Códigos de error de PostgreSQL (SQLSTATE).
-NOT_NULL = "23502"
-FOREIGN_KEY = "23503"
-UNIQUE = "23505"
-CHECK = "23514"
-RESTRICT = "23001"
-TOO_LONG = "22001"
-GENERATED_ALWAYS = "428C9"
-
-RUC_A = "20000000001"
-RUC_B = "20000000002"
-RUC_X = "20999999999"
 MISSING_ID = 999_999_999
 
-# Valores válidos de cada tabla, sin sus claves foráneas.
-VALID = {
-    "empresa_proveedora": {
-        "razon_social": "Soporte Ficticio S.A.C.",
-        "ruc": RUC_A,
-        "correo": "contacto@proveedora.example",
-        "telefono": None,
-        "direccion": "Av. Inventada 100",
-    },
-    "cliente_empresarial": {
-        "nombre": "Bodega Sol",
-        "correo": "contacto@bodega.example",
-        "telefono": None,
-    },
-    "ruc": {"numero_ruc": RUC_X, "razon_social": "Bodega Sol E.I.R.L."},
-    "direccion_ruc": {"direccion": "Jr. Imaginario 200"},
-}
-
-
-def insert(connection, table, **changes):
-    """Inserta una fila válida, con los cambios indicados, y devuelve su id."""
-    values = VALID[table] | changes
-    columns = ", ".join(values)
-    parameters = ", ".join(f":{column}" for column in values)
-    query = f"INSERT INTO {table} ({columns}) VALUES ({parameters}) RETURNING id"
-    return connection.scalar(text(query), values)
-
-
-@contextmanager
-def rejected(connection, code, constraint=None, column=None):
-    """Exige que PostgreSQL rechace la operación por el motivo indicado."""
-    with pytest.raises(DBAPIError) as caught, connection.begin_nested():
-        yield
-
-    error = caught.value.orig
-    assert error.sqlstate == code
-    assert error.diag.constraint_name == constraint
-    assert error.diag.column_name == column
+ORGANIZATION_TABLES = [
+    "empresa_proveedora",
+    "cliente_empresarial",
+    "ruc",
+    "direccion_ruc",
+]
 
 
 @pytest.fixture
@@ -125,7 +97,7 @@ def test_one_to_many_relationships(connection, parents, client):
     assert count("direccion_ruc", "ruc_id", ruc) == 2
 
 
-@pytest.mark.parametrize("table", VALID)
+@pytest.mark.parametrize("table", ORGANIZATION_TABLES)
 def test_postgresql_assigns_id_state_and_date(connection, parents, table):
     query = f"SELECT id, estado, fecha_registro FROM {table}"
     row = connection.execute(text(query)).one()
@@ -323,7 +295,11 @@ REQUIRED = [
     ("ruc", "razon_social"),
     ("direccion_ruc", "ruc_id"),
     ("direccion_ruc", "direccion"),
-    *((table, column) for table in VALID for column in ("estado", "fecha_registro")),
+    *(
+        (table, column)
+        for table in ORGANIZATION_TABLES
+        for column in ("estado", "fecha_registro")
+    ),
 ]
 
 
@@ -412,7 +388,6 @@ def test_ruc_must_belong_to_the_provider_of_its_client(
 @pytest.mark.parametrize(
     ("table", "constraint"),
     [
-        ("empresa_proveedora", "fk_cliente_empresarial_empresa_proveedora_id"),
         ("cliente_empresarial", "fk_ruc_empresa_proveedora_id_cliente_empresarial_id"),
         ("ruc", "fk_direccion_ruc_ruc_id"),
     ],
@@ -420,6 +395,18 @@ def test_ruc_must_belong_to_the_provider_of_its_client(
 def test_rows_with_dependents_cannot_be_deleted(connection, parents, table, constraint):
     with rejected(connection, RESTRICT, constraint):
         connection.execute(text(f"DELETE FROM {table}"))
+
+
+def test_providers_can_never_be_deleted(connection, parents, other_provider):
+    # Con clientes lo impide su clave foránea. Sin ellos, los permisos que se retiran
+    # sobre la auditoría: PostgreSQL los necesita para comprobar que no la use nadie.
+    delete = text("DELETE FROM empresa_proveedora WHERE id = :id")
+    with_client = parents["cliente_empresarial"]["empresa_proveedora_id"]
+
+    with rejected(connection, RESTRICT, "fk_cliente_empresarial_empresa_proveedora_id"):
+        connection.execute(delete, {"id": with_client})
+    with rejected(connection, NO_PERMISSION):
+        connection.execute(delete, {"id": other_provider})
 
 
 def test_deactivating_keeps_the_row_and_its_dependents(connection, parents):
@@ -518,12 +505,7 @@ def saved_provider(migrated_engine, database_lock):
 
     if database_lock.lost:
         return
-    with migrated_engine.begin() as connection:
-        for table in ("direccion_ruc", "ruc", "cliente_empresarial"):
-            connection.execute(text(f"DELETE FROM {table}"))
-        connection.execute(
-            text("DELETE FROM empresa_proveedora WHERE id = :id"), {"id": provider_id}
-        )
+    delete_all_rows(migrated_engine)
 
 
 def register_client(
@@ -555,7 +537,8 @@ def count_rows(engine):
     """Cuenta las filas desde otra conexión: solo ve lo confirmado."""
     with engine.connect() as connection:
         return [
-            connection.scalar(text(f"SELECT count(*) FROM {table}")) for table in VALID
+            connection.scalar(text(f"SELECT count(*) FROM {table}"))
+            for table in ORGANIZATION_TABLES
         ]
 
 

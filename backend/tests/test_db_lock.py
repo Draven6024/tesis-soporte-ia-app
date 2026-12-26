@@ -11,6 +11,7 @@ from db_lock import (
     LockLost,
     exclusive_test_database,
 )
+from integrity_tools import delete_all_rows
 from sqlalchemy import Engine, event, text
 
 from app.core.config import BACKEND_DIR
@@ -197,14 +198,14 @@ from migration_tools import alembic_config
 from sqlalchemy import text
 from test_db_lock import terminate
 
-DELETE = text("DELETE FROM empresa_proveedora")
+CHANGE = text("UPDATE empresa_proveedora SET razon_social = 'Cambiada'")
 
 
 @pytest.fixture
 def cleaned(database_engine, database_lock):
     yield
     with database_engine.begin() as connection:
-        connection.execute(DELETE)
+        connection.execute(CHANGE)
 
 
 def test_pierde(database_settings, database_engine, database_lock{fixture}):
@@ -223,16 +224,16 @@ AFTER_LOSING = {
         "",
         f"{LOSE}; command.downgrade(alembic_config(database_settings), 'base')",
     ),
-    "borrar datos": (
+    "cambiar datos": (
         "",
         # En AUTOCOMMIT cada consulta se guarda sola: hay que detenerla antes.
         f"{LOSE}\n    engine = database_engine.execution_options("
         "isolation_level='AUTOCOMMIT')\n"
-        "    with engine.connect() as c: c.execute(DELETE)",
+        "    with engine.connect() as c: c.execute(CHANGE)",
     ),
     "confirmar cambios": (
         "",
-        f"with database_engine.begin() as c: c.execute(DELETE); {LOSE}",
+        f"with database_engine.begin() as c: c.execute(CHANGE); {LOSE}",
     ),
     "limpieza de una fixture": (", cleaned", LOSE),
 }
@@ -240,7 +241,7 @@ AFTER_LOSING = {
 
 @pytest.fixture
 def saved_provider(migrated_engine, database_lock):
-    """Una fila guardada de verdad, para comprobar que nadie la borra."""
+    """Una fila guardada de verdad, para comprobar que nadie la cambia."""
     query = text(
         "INSERT INTO empresa_proveedora (razon_social, ruc, correo, direccion)"
         " VALUES ('Ficticia', '20000000001', 'a@ficticia.example', 'Calle 1')"
@@ -250,8 +251,7 @@ def saved_provider(migrated_engine, database_lock):
     yield
     if database_lock.lost:
         return
-    with migrated_engine.begin() as connection:
-        connection.execute(text("DELETE FROM empresa_proveedora"))
+    delete_all_rows(migrated_engine)
 
 
 @pytest.mark.parametrize("name", AFTER_LOSING)
@@ -272,8 +272,8 @@ def test_a_run_that_loses_the_lock_stops_without_changes(
     assert "SUITE COMPLETA" not in output
     assert tables(migrated_engine) == before
     with migrated_engine.connect() as connection:
-        query = text("SELECT count(*) FROM empresa_proveedora")
-        assert connection.scalar(query) == 1
+        query = text("SELECT razon_social FROM empresa_proveedora")
+        assert connection.scalars(query).all() == ["Ficticia"]
 
 
 def test_a_new_run_works_after_another_lost_the_lock(tmp_path, database_settings):

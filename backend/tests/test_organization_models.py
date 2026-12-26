@@ -12,7 +12,6 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import configure_mappers
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from app.db.base import Base
 from app.models import ClienteEmpresarial, DireccionRuc, EmpresaProveedora, Ruc
 
 MODELS = [EmpresaProveedora, ClienteEmpresarial, Ruc, DireccionRuc]
@@ -62,9 +61,10 @@ UNIQUES = {
         "uq_ruc_empresa_proveedora_id_numero_ruc": [
             "empresa_proveedora_id",
             "numero_ruc",
-        ]
+        ],
+        "uq_ruc_id_cliente_empresarial_id": ["id", "cliente_empresarial_id"],
     },
-    "direccion_ruc": {},
+    "direccion_ruc": {"uq_direccion_ruc_id_ruc_id": ["id", "ruc_id"]},
 }
 # Nombre: (columnas, columnas de destino)
 FOREIGN_KEYS = {
@@ -115,10 +115,6 @@ def compile_sql(element):
 
 def constraints(table, kind):
     return [c for c in table.constraints if type(c) is kind]
-
-
-def test_only_the_approved_tables_are_registered():
-    assert set(Base.metadata.tables) == set(COLUMNS)
 
 
 @by_table

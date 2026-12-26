@@ -7,31 +7,21 @@ entre otras: que todo cliente tenga un RUC y todo RUC una dirección, los efecto
 desactivar un registro y los permisos de acceso.
 """
 
-from datetime import datetime
-
 from sqlalchemy import (
     CHAR,
     BigInteger,
     CheckConstraint,
-    DateTime,
     ForeignKey,
     ForeignKeyConstraint,
-    Identity,
     Index,
     String,
     UniqueConstraint,
-    func,
     text,
-    true,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
-
-
-def _not_blank(column: str) -> CheckConstraint:
-    """Rechaza textos vacíos o formados solo por espacios."""
-    return CheckConstraint(f"btrim({column}) <> ''", name=f"{column}_no_vacio")
+from app.models.common import CommonColumns, not_blank
 
 
 def _ruc_format(column: str) -> CheckConstraint:
@@ -39,38 +29,22 @@ def _ruc_format(column: str) -> CheckConstraint:
     return CheckConstraint(f"{column} ~ '^[0-9]{{11}}$'", name=f"{column}_formato")
 
 
-class _CommonColumns:
-    """Columnas que se repiten en todas las tablas de este archivo.
-
-    PostgreSQL asigna sus valores, también si el registro no se crea desde la API.
-    sort_order coloca estado y fecha_registro al final de cada tabla.
-    """
-
-    id: Mapped[int] = mapped_column(
-        BigInteger, Identity(always=True), primary_key=True, sort_order=-1
-    )
-    estado: Mapped[bool] = mapped_column(server_default=true(), sort_order=1)
-    fecha_registro: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), sort_order=1
-    )
-
-
 # En todas las relaciones se impide borrar un registro del que dependen otros:
 # - ondelete="RESTRICT": PostgreSQL rechaza el borrado.
 # - passive_deletes="all": SQLAlchemy no intenta desvincular antes los dependientes.
 
 
-class EmpresaProveedora(_CommonColumns, Base):
+class EmpresaProveedora(CommonColumns, Base):
     """Empresa que presta el servicio de soporte."""
 
     __tablename__ = "empresa_proveedora"
     __table_args__ = (
         UniqueConstraint("ruc"),
         _ruc_format("ruc"),
-        _not_blank("razon_social"),
-        _not_blank("correo"),
-        _not_blank("telefono"),
-        _not_blank("direccion"),
+        not_blank("razon_social"),
+        not_blank("correo"),
+        not_blank("telefono"),
+        not_blank("direccion"),
     )
 
     razon_social: Mapped[str] = mapped_column(String(255))
@@ -84,7 +58,7 @@ class EmpresaProveedora(_CommonColumns, Base):
     )
 
 
-class ClienteEmpresarial(_CommonColumns, Base):
+class ClienteEmpresarial(CommonColumns, Base):
     """MYPE atendida por una proveedora. Agrupa uno o varios RUC."""
 
     __tablename__ = "cliente_empresarial"
@@ -102,9 +76,9 @@ class ClienteEmpresarial(_CommonColumns, Base):
             text('lower(nombre COLLATE "pg_c_utf8")'),
             unique=True,
         ),
-        _not_blank("nombre"),
-        _not_blank("correo"),
-        _not_blank("telefono"),
+        not_blank("nombre"),
+        not_blank("correo"),
+        not_blank("telefono"),
     )
 
     # Sin índice propio: los dos anteriores ya empiezan por esta columna.
@@ -123,7 +97,7 @@ class ClienteEmpresarial(_CommonColumns, Base):
     )
 
 
-class Ruc(_CommonColumns, Base):
+class Ruc(CommonColumns, Base):
     """RUC de un cliente, con su propia razón social.
 
     El número es único por proveedora. Una restricción UNIQUE solo ve columnas de su
@@ -141,8 +115,10 @@ class Ruc(_CommonColumns, Base):
             ondelete="RESTRICT",
         ),
         UniqueConstraint("empresa_proveedora_id", "numero_ruc"),
+        # Destino de una clave compuesta de UsuarioDireccion, como en el cliente.
+        UniqueConstraint("id", "cliente_empresarial_id"),
         _ruc_format("numero_ruc"),
-        _not_blank("razon_social"),
+        not_blank("razon_social"),
     )
 
     empresa_proveedora_id: Mapped[int] = mapped_column(BigInteger)
@@ -158,11 +134,15 @@ class Ruc(_CommonColumns, Base):
     )
 
 
-class DireccionRuc(_CommonColumns, Base):
+class DireccionRuc(CommonColumns, Base):
     """Dirección de un RUC."""
 
     __tablename__ = "direccion_ruc"
-    __table_args__ = (_not_blank("direccion"),)
+    __table_args__ = (
+        # Destino de una clave compuesta de UsuarioDireccion.
+        UniqueConstraint("id", "ruc_id"),
+        not_blank("direccion"),
+    )
 
     ruc_id: Mapped[int] = mapped_column(
         ForeignKey("ruc.id", ondelete="RESTRICT"), index=True

@@ -1,0 +1,286 @@
+"""Permisos por rol: cuáles existen, comprobarlos y cambiarlos.
+
+Los permisos vigentes se leen de PostgreSQL en cada operación. No se guardan en
+memoria ni viajarán en el token de acceso: un cambio afecta a la operación siguiente.
+"""
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session
+
+from app.models import (
+    ClienteEmpresarial,
+    EmpresaProveedora,
+    PermisoRol,
+    Rol,
+    Usuario,
+)
+from app.services.audit import Accion, record_activity
+
+
+class Permiso(StrEnum):
+    """Permisos que comprueba el backend. Se guardan con este nombre."""
+
+    CLIENTES_CONSULTAR = "CLIENTES_CONSULTAR"
+    CLIENTES_REGISTRAR = "CLIENTES_REGISTRAR"
+    CLIENTES_MODIFICAR = "CLIENTES_MODIFICAR"
+    CLIENTES_CAMBIAR_ESTADO = "CLIENTES_CAMBIAR_ESTADO"
+    RUC_REGISTRAR_MODIFICAR = "RUC_REGISTRAR_MODIFICAR"
+    RUC_CAMBIAR_ESTADO = "RUC_CAMBIAR_ESTADO"
+    DIRECCIONES_REGISTRAR_MODIFICAR = "DIRECCIONES_REGISTRAR_MODIFICAR"
+    DIRECCIONES_CAMBIAR_ESTADO = "DIRECCIONES_CAMBIAR_ESTADO"
+    JEFES_REGISTRAR_MODIFICAR = "JEFES_REGISTRAR_MODIFICAR"
+    JEFES_CAMBIAR_ESTADO = "JEFES_CAMBIAR_ESTADO"
+    TRABAJADORES_REGISTRAR_MODIFICAR = "TRABAJADORES_REGISTRAR_MODIFICAR"
+    TRABAJADORES_CAMBIAR_ESTADO = "TRABAJADORES_CAMBIAR_ESTADO"
+    ASIGNACIONES_GESTIONAR = "ASIGNACIONES_GESTIONAR"
+
+    # Exclusivos del administrador: ningún otro rol puede recibirlos.
+    PERMISOS_GESTIONAR = "PERMISOS_GESTIONAR"
+    TECNICOS_GESTIONAR = "TECNICOS_GESTIONAR"
+    ENLACES_RECUPERACION_GENERAR = "ENLACES_RECUPERACION_GENERAR"
+
+
+ADMIN_ONLY = frozenset(
+    {
+        Permiso.PERMISOS_GESTIONAR,
+        Permiso.TECNICOS_GESTIONAR,
+        Permiso.ENLACES_RECUPERACION_GENERAR,
+    }
+)
+
+# Lo que el administrador puede habilitar o no. Al crear una proveedora, todos quedan
+# habilitados. Lo que no figura aquí no se puede cambiar: ni los límites de un rol, ni
+# sus funciones básicas, ni nada del administrador, que tiene siempre todos.
+CONFIGURABLE: dict[Rol, frozenset[Permiso]] = {
+    Rol.TECNICO: frozenset(Permiso) - ADMIN_ONLY,
+    Rol.JEFE_MYPE: frozenset(
+        {
+            Permiso.TRABAJADORES_REGISTRAR_MODIFICAR,
+            Permiso.TRABAJADORES_CAMBIAR_ESTADO,
+            Permiso.ASIGNACIONES_GESTIONAR,
+        }
+    ),
+    Rol.TRABAJADOR: frozenset(),
+}
+
+# Se ejercen sobre toda la proveedora. Los demás actúan sobre un cliente concreto.
+PROVIDER_WIDE = ADMIN_ONLY | {Permiso.CLIENTES_CONSULTAR, Permiso.CLIENTES_REGISTRAR}
+
+
+class AccessDenied(Exception):
+    """Operación no autorizada.
+
+    El mensaje es siempre el mismo: no revela si la cuenta está inactiva, si falta el
+    permiso o si el cliente existe en otra proveedora.
+    """
+
+    def __init__(self):
+        super().__init__("No tienes autorización para realizar esta operación.")
+
+
+class PermissionNotConfigurable(ValueError):
+    """El permiso no se puede cambiar para ese rol."""
+
+    def __init__(self, rol: Rol, permiso: Permiso):
+        super().__init__(f"El permiso {permiso} no es configurable para {rol}.")
+
+
+class PermissionsNotInitialized(RuntimeError):
+    """Falta la fila de un permiso configurable: la proveedora se creó incompleta."""
+
+
+@dataclass(frozen=True)
+class Access:
+    """Quién actúa y hasta dónde llega. Las consultas deben limitarse a esto."""
+
+    usuario_id: int
+    rol: Rol
+    empresa_proveedora_id: int
+    # Vacío para el personal de soporte, que alcanza a todos los clientes de su
+    # proveedora.
+    cliente_empresarial_id: int | None
+
+
+def _active_user(session: Session, usuario_id: int, *, lock: bool = False) -> Access:
+    """Datos actuales del usuario. Rechaza a los inexistentes y a los inactivos.
+
+    También a los de un cliente o una proveedora inactivos, cuyo acceso está suspendido.
+    Con lock, nadie puede desactivar al usuario hasta que termine la transacción.
+    """
+    # Se piden columnas y no el objeto Usuario: la sesión podría devolver uno que ya
+    # tuviera en memoria, con datos anteriores.
+    provider_id = func.coalesce(
+        Usuario.empresa_proveedora_id, ClienteEmpresarial.empresa_proveedora_id
+    )
+    query = (
+        select(Usuario.rol, provider_id, Usuario.cliente_empresarial_id)
+        .outerjoin(Usuario.cliente_empresarial)
+        .join(EmpresaProveedora, EmpresaProveedora.id == provider_id)
+        .where(
+            Usuario.id == usuario_id,
+            Usuario.estado,
+            EmpresaProveedora.estado,
+            or_(Usuario.cliente_empresarial_id.is_(None), ClienteEmpresarial.estado),
+        )
+    )
+    if lock:
+        query = query.with_for_update(read=True, of=Usuario)
+    row = session.execute(query).one_or_none()
+    if row is None:
+        raise AccessDenied
+    rol, provider, client = row
+    return Access(usuario_id, Rol(rol), provider, client)
+
+
+def _lock_active_provider(session: Session, provider_id: int) -> None:
+    """Impide que la proveedora se suspenda hasta que termine la transacción.
+
+    Si se está suspendiendo en ese momento, espera y después rechaza la operación.
+    """
+    query = (
+        select(EmpresaProveedora.id)
+        .where(EmpresaProveedora.id == provider_id, EmpresaProveedora.estado)
+        .with_for_update(read=True)
+    )
+    if session.scalar(query) is None:
+        raise AccessDenied
+
+
+def _is_granted(session: Session, access: Access, permiso: Permiso) -> bool:
+    if access.rol is Rol.ADMINISTRADOR_SOPORTE:
+        return True
+    # También descarta una fila escrita por error en la tabla.
+    if permiso not in CONFIGURABLE[access.rol]:
+        return False
+
+    needed = {permiso}
+    if access.rol is Rol.TECNICO:
+        # Sin poder consultar los clientes, sus demás permisos no tienen efecto.
+        needed.add(Permiso.CLIENTES_CONSULTAR)
+    enabled = session.scalars(
+        select(PermisoRol.permiso).where(
+            PermisoRol.empresa_proveedora_id == access.empresa_proveedora_id,
+            PermisoRol.rol == access.rol,
+            PermisoRol.permiso.in_(needed),
+            PermisoRol.habilitado,
+        )
+    )
+    # Si falta una fila, el permiso está denegado.
+    return needed <= set(enabled)
+
+
+def _can_reach_client(session: Session, access: Access, client_id: int) -> bool:
+    if access.cliente_empresarial_id is not None:
+        return client_id == access.cliente_empresarial_id
+    query = select(ClienteEmpresarial.id).where(
+        ClienteEmpresarial.id == client_id,
+        ClienteEmpresarial.empresa_proveedora_id == access.empresa_proveedora_id,
+    )
+    return session.scalar(query) is not None
+
+
+def require_permission(
+    session: Session,
+    usuario_id: int,
+    permiso: Permiso,
+    *,
+    cliente_empresarial_id: int | None = None,
+) -> Access:
+    """Exige que el usuario pueda hacer algo ahora mismo; si no, AccessDenied.
+
+    Si el permiso se ejerce sobre un cliente, hay que indicar cuál: así no se puede
+    olvidar comprobar que sea de su proveedora o, para un jefe, su propia empresa.
+    """
+    if cliente_empresarial_id is None and permiso not in PROVIDER_WIDE:
+        raise ValueError(f"{permiso} exige indicar el cliente.")
+
+    access = _active_user(session, usuario_id)
+    if not _is_granted(session, access, permiso):
+        raise AccessDenied
+    if cliente_empresarial_id is not None and not _can_reach_client(
+        session, access, cliente_empresarial_id
+    ):
+        raise AccessDenied
+    return access
+
+
+def create_default_permissions(session: Session, empresa_proveedora_id: int) -> None:
+    """Crea los permisos de una proveedora nueva, todos habilitados."""
+    session.add_all(
+        PermisoRol(
+            empresa_proveedora_id=empresa_proveedora_id,
+            rol=rol,
+            permiso=permiso,
+            habilitado=True,
+        )
+        for rol, permisos in CONFIGURABLE.items()
+        for permiso in sorted(permisos)
+    )
+    session.flush()
+
+
+def change_role_permission(
+    session: Session, usuario_id: int, *, rol: Rol, permiso: Permiso, habilitado: bool
+) -> bool:
+    """Habilita o deshabilita un permiso de un rol y lo anota en la auditoría.
+
+    La proveedora es siempre la del administrador que actúa: no se puede indicar otra.
+    Devuelve False, sin anotar nada, si el permiso ya tenía ese valor.
+
+    No confirma los cambios: el cambio y su anotación pertenecen a la transacción de
+    quien llama, y se guardan o se descartan juntos.
+    """
+    # Si algo falla entre el cambio y su anotación, se deshacen ambos, aunque quien
+    # llama capture el error y confirme el resto de su trabajo.
+    with session.begin_nested():
+        # Orden de los bloqueos: proveedora, usuario y permiso. Toda operación que
+        # suspenda una proveedora o desactive a un usuario debe seguir el mismo orden,
+        # bloqueando antes la fila de la proveedora. Con otro orden, dos operaciones
+        # podrían quedarse esperando la una a la otra.
+        provider_id = _active_user(session, usuario_id).empresa_proveedora_id
+        _lock_active_provider(session, provider_id)
+        # Se lee otra vez: pudo cambiar mientras se esperaba.
+        admin = _active_user(session, usuario_id, lock=True)
+        if admin.empresa_proveedora_id != provider_id or not _is_granted(
+            session, admin, Permiso.PERMISOS_GESTIONAR
+        ):
+            raise AccessDenied
+        if permiso not in CONFIGURABLE.get(rol, frozenset()):
+            raise PermissionNotConfigurable(rol, permiso)
+
+        # Con la fila bloqueada, el valor anterior es el real aunque otro administrador
+        # la cambie a la vez. populate_existing descarta lo que hubiera en memoria.
+        row = session.scalar(
+            select(PermisoRol)
+            .where(
+                PermisoRol.empresa_proveedora_id == admin.empresa_proveedora_id,
+                PermisoRol.rol == rol,
+                PermisoRol.permiso == permiso,
+            )
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
+        if row is None:
+            raise PermissionsNotInitialized(f"Falta el permiso {permiso} de {rol}.")
+        if row.habilitado == habilitado:
+            return False
+
+        previous, row.habilitado = row.habilitado, habilitado
+        record_activity(
+            session,
+            empresa_proveedora_id=admin.empresa_proveedora_id,
+            usuario_id=admin.usuario_id,
+            accion=Accion.PERMISO_MODIFICADO,
+            entidad=PermisoRol.__tablename__,
+            entidad_id=row.id,
+            detalle={
+                "rol": rol,
+                "permiso": permiso,
+                "valor_anterior": previous,
+                "valor_nuevo": habilitado,
+            },
+        )
+        return True

@@ -1,6 +1,6 @@
 # Backend
 
-API del sistema de soporte técnico, desarrollada con Python y FastAPI. Por ahora incluye la estructura base, la configuración, el endpoint `/health`, la conexión a PostgreSQL, los modelos de organizaciones (proveedoras, clientes, RUC y direcciones) y su migración.
+API del sistema de soporte técnico, desarrollada con Python y FastAPI. Por ahora incluye la estructura base, la configuración, el endpoint `/health`, la conexión a PostgreSQL, los modelos de organizaciones, usuarios, sesiones, permisos y auditoría con sus migraciones, el tratamiento seguro de contraseñas, la comprobación y el cambio de permisos por rol, y el script que crea la primera proveedora. Todavía no hay inicio de sesión ni endpoints que usen esos datos.
 
 ## Requisitos
 
@@ -49,7 +49,7 @@ Hay que activar el entorno cada vez que se abre una terminal nueva. Para salir d
 
 | Archivo | Contenido |
 |---|---|
-| `requirements.txt` | Lo necesario para ejecutar la API: FastAPI, Uvicorn, pydantic-settings, SQLAlchemy, Alembic y psycopg |
+| `requirements.txt` | Lo necesario para ejecutar la API: FastAPI, Uvicorn, pydantic-settings, SQLAlchemy, Alembic, psycopg y argon2-cffi |
 | `requirements-dev.txt` | Lo anterior más las herramientas de prueba: pytest y HTTPX |
 
 ## 2. Preparar PostgreSQL
@@ -189,9 +189,26 @@ La base de pruebas no necesita estos comandos: las pruebas le aplican las migrac
 
 No crees ni cambies tablas desde pgAdmin: ambas bases deben tener la misma estructura, y para eso están las migraciones.
 
+### Auditoría: solo insertar y consultar
+
+La migración `6986b7ea07e2` retira al usuario de la aplicación los permisos para modificar, borrar o vaciar `registro_actividad`. Consecuencias:
+
+- PostgreSQL tampoco permite borrar proveedoras ni usuarios, porque para hacerlo necesitaría esos permisos. En esta aplicación se desactivan; no se borran.
+- No es una protección absoluta: ese usuario es el propietario de la tabla y podría devolverse los permisos o eliminarla. Impedirlo exige usar un usuario para las migraciones y otro para la aplicación, algo que se debe decidir antes de desplegar.
+
+### Permisos por rol
+
+`app/services/permissions.py` contiene la lista de permisos y las tres operaciones: crear los de una proveedora nueva, comprobar uno y cambiarlo.
+
+- Se leen de PostgreSQL en cada operación, así que un cambio afecta a la siguiente.
+- Cada cambio se anota en `registro_actividad` dentro de la misma transacción.
+- Ninguna de estas funciones confirma los cambios: quien las llame debe ejecutar `session.commit()`.
+
+Para añadir un permiso hacen falta dos cosas: incluirlo en la lista y crear una migración que añada su valor a las proveedoras existentes. Mientras falte la fila, el permiso está denegado.
+
 ### Requisito del servidor: `pg_c_utf8`
 
-Una proveedora no puede tener dos clientes cuyo nombre solo se diferencie en las mayúsculas, como «Bodega Ñandú» y «BODEGA ÑANDÚ». Las tildes y la ñ sí distinguen: «Peña» y «Pena» son nombres diferentes. Para comparar igual en cualquier servidor, el índice usa la colación `pg_c_utf8`, incluida en PostgreSQL desde la versión 17. Solo funciona en bases con codificación `UTF8`.
+Una proveedora no puede tener dos clientes cuyo nombre solo se diferencie en las mayúsculas, como «Bodega Ñandú» y «BODEGA ÑANDÚ». Las tildes y la ñ sí distinguen: «Peña» y «Pena» son nombres diferentes. Para comparar igual en cualquier servidor, el índice usa la colación `pg_c_utf8` (también los de correos y nombres de usuario), incluida en PostgreSQL desde la versión 17. Solo funciona en bases con codificación `UTF8`.
 
 La comparación está pensada para nombres en español. No garantiza la equivalencia completa en todos los alfabetos ni entre todas las representaciones Unicode:
 
@@ -204,7 +221,44 @@ La comparación está pensada para nombres en español. No garantiza la equivale
 SELECT current_setting('server_encoding'), lower('BODEGA ÑANDÚ' COLLATE "pg_c_utf8");
 ```
 
-## 6. Ejecutar las pruebas
+## 6. Crear la primera proveedora
+
+Este script crea la primera empresa proveedora, sus permisos y su administrador. Se ejecuta una sola vez en cada base, después de aplicar las migraciones:
+
+```
+python -m scripts.inicializar
+```
+
+> **Escribe en la base indicada en la configuración.** Las variables de entorno `DB_*` tienen prioridad sobre `.env` (apartado 3), así que podría no ser la que esperas. El script muestra a cuál está conectado de verdad: compruébalo antes de escribir su nombre para continuar.
+
+> **Antes de guardar datos reales, cambia las contraseñas locales de PostgreSQL que se hayan compartido,** por ejemplo en un chat, un correo o una captura de pantalla. También las que sean cortas o fáciles de adivinar. Hasta entonces, usa solo datos ficticios.
+
+1. Pide los datos. Todos son obligatorios, salvo los teléfonos.
+2. Muestra una contraseña temporal **una sola vez** y pide confirmar que la guardaste. El administrador deberá cambiarla en su primer inicio de sesión, que todavía no está disponible.
+3. Crea todo junto. Si cancelas con `Ctrl + C` o algo falla antes de guardar, no se crea nada.
+
+- Si ya existe una proveedora, se detiene sin modificarla. Si encuentra datos incompletos, indica qué falta y no intenta repararlos.
+- No admite argumentos. No escribas contraseñas en el comando: quedarían en el historial de la terminal.
+- Solo funciona directamente en una terminal: rechaza guardar o enviar su salida a otro lugar, porque incluiría la contraseña. No lo ejecutes mientras grabas la terminal, por ejemplo con `Start-Transcript`, y ciérrala al terminar.
+- Si la terminal de Git Bash lo rechaza, usa PowerShell.
+
+**Si falla justo al guardar,** por ejemplo porque se corta la conexión, el script busca al administrador que intentó crear y comprueba que sea exactamente el mismo, incluido el hash de su contraseña. No repite la operación y tarda como máximo 20 segundos. Si se agota ese tiempo o pulsas `Ctrl + C` mientras comprueba, el resultado es incierto. Puede responder:
+
+| Resultado | Qué hacer |
+|---|---|
+| Sí se guardaron | La contraseña mostrada es la correcta |
+| No se ha creado nada | Descarta la contraseña y vuelve a ejecutar el script |
+| Resultado incierto | Conserva la contraseña, sin darla por válida, y anota la base y el servidor que indica el mensaje |
+
+Tras un resultado incierto, vuelve a ejecutar el script cuando la base funcione. **Comprueba que muestra la misma base y el mismo servidor:** lo que ocurra en otra base no demuestra nada sobre el primer intento.
+
+- **Si termina de crear la proveedora en esa misma base,** el primer intento no se guardó. Descarta la contraseña anterior y usa la nueva.
+- **Si dice que ya existe una proveedora,** pudo guardarse el primer intento o crearla otra persona. Conserva la primera contraseña hasta comprobarla al iniciar sesión.
+- **Que vuelva a pedir los datos no demuestra nada:** el primer intento todavía podría guardarse.
+
+Si el guardado se queda esperando sin responder, pulsa `Ctrl + C`: el script dejará de esperar, en unos 10 segundos como máximo, y hará la comprobación.
+
+## 7. Ejecutar las pruebas
 
 ```
 python -m pytest
@@ -267,11 +321,14 @@ backend/
 ├── app/
 │   ├── main.py            # Crea la aplicación FastAPI
 │   ├── core/config.py     # Lee y valida las variables de entorno
+│   ├── core/passwords.py  # Política, hash Argon2id y contraseñas temporales
 │   ├── db/base.py         # Clase base de los modelos y nombres de las restricciones
 │   ├── db/session.py      # Motor y sesiones de SQLAlchemy, en UTC
-│   ├── models/            # Tablas: proveedoras, clientes, RUC y direcciones
+│   ├── models/            # Tablas: organizaciones, usuarios, acceso, permisos y auditoría
+│   ├── services/          # Operaciones: permisos, auditoría e inicialización
 │   └── api/health.py      # Endpoint /health
 ├── migrations/            # Alembic; las migraciones están en versions/
+├── scripts/               # Tareas manuales: crear la primera proveedora
 ├── tests/                 # Pruebas automatizadas
 ├── .env.example           # Plantilla para desarrollo
 ├── .env.test.example      # Plantilla para pruebas
