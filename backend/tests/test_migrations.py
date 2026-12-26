@@ -1,26 +1,15 @@
 """Pruebas de la configuración de Alembic. No aplican migraciones."""
 
-from io import StringIO
-
 import pytest
 from alembic import command
-from alembic.config import Config
 from alembic.runtime.environment import EnvironmentContext
 from alembic.script import ScriptDirectory
 from alembic.util import CommandError
+from migration_tools import alembic_config
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import OperationalError
 
-from app.core.config import BACKEND_DIR, Settings
-
-ALEMBIC_INI = BACKEND_DIR / "alembic.ini"
-
-
-def alembic_config(settings=None):
-    config = Config(ALEMBIC_INI, stdout=StringIO())
-    if settings is not None:
-        config.attributes["settings"] = settings
-    return config
+from app.core.config import Settings
 
 
 def test_alembic_ini_has_no_database_url():

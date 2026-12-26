@@ -1,6 +1,7 @@
-"""Pruebas con conexiones reales a la base de pruebas. No crean tablas."""
+"""Pruebas de conexión, sesiones y permisos con la base de pruebas real."""
 
 import logging
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -33,6 +34,12 @@ def test_connects_to_the_expected_server(database_engine):
         row = connection.execute(query).one()
 
     assert tuple(row) == ("soporte_test", "soporte_test_app", 18)
+
+
+def test_connections_use_utc(database_engine):
+    with database_engine.connect() as connection:
+        assert connection.scalar(text("SHOW timezone")) == "UTC"
+        assert connection.scalar(text("SELECT now()")).utcoffset() == timedelta(0)
 
 
 def test_wrong_password_is_rejected_and_hidden(database_settings, caplog):

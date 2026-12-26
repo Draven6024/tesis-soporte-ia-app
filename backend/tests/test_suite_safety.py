@@ -35,27 +35,36 @@ INTEGRATION = {
 }
 
 # Fallos provocados: una conexión rechazada, una comparación que incluye la
-# contraseña entre los argumentos y un error dentro de la función auxiliar.
+# contraseña entre los argumentos y un error dentro de la función auxiliar. No usan
+# database_settings para que la ejecución no se detenga antes por falta de conexión.
 FAILURES = {
     "test_uno.py": """
 import logging
 
+import pytest
+from app.db.session import create_database_engine
 from db_checks import is_wrong_password
+from db_settings import DatabaseTestSettings
 from sqlalchemy import text
 
 
-def test_conexion(database_engine):
+@pytest.fixture
+def settings():
+    return DatabaseTestSettings()
+
+
+def test_conexion(settings):
     logging.getLogger("sqlalchemy").setLevel(logging.DEBUG)
-    with database_engine.connect() as connection:
+    with create_database_engine(settings).connect() as connection:
         connection.scalar(text("SELECT 1"))
 
 
-def test_comparacion(database_settings):
-    assert is_wrong_password(database_settings, database_settings.db_password)
+def test_comparacion(settings):
+    assert is_wrong_password(settings, settings.db_password)
 
 
-def test_error_interno(database_settings):
-    is_wrong_password(None, database_settings.db_password)
+def test_error_interno(settings):
+    is_wrong_password(None, settings.db_password)
 """
 }
 
@@ -95,6 +104,7 @@ STOPPED_RUNS = {"detenida con -x": (first_test("assert False"), ["-x"], None)}
 INVALID_RUNS = {
     "sin .env.test": (INTEGRATION, [], None),
     "credenciales de desarrollo": (INTEGRATION, [], ENV_DEVELOPMENT),
+    "sin conexión": (INTEGRATION, [], ENV_TEST),
 }
 FAILED_RUNS = {
     "normal": (FAILURES, [], ENV_TEST),
@@ -111,7 +121,7 @@ def run_pytest(folder, files, arguments, env_test):
     shutil.copytree(BACKEND_DIR / "app", folder / "app", ignore=ignore)
     shutil.copy(BACKEND_DIR / "pytest.ini", folder)
     (folder / "tests").mkdir()
-    for name in ("conftest.py", "db_settings.py", "db_checks.py"):
+    for name in ("conftest.py", "db_settings.py", "db_checks.py", "db_lock.py"):
         shutil.copy(BACKEND_DIR / "tests" / name, folder / "tests")
     for name, content in files.items():
         (folder / "tests" / name).write_text(content, encoding="utf-8")
@@ -169,17 +179,18 @@ def test_stopped_run_is_reported_as_partial(results, name):
 
 
 @pytest.mark.parametrize(
-    ("name", "variables"),
+    ("name", "message"),
     [
-        ("sin .env.test", "DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD"),
-        ("credenciales de desarrollo", "DB_NAME, DB_USER"),
+        ("sin .env.test", "Revisa: DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD."),
+        ("credenciales de desarrollo", "Revisa: DB_NAME, DB_USER."),
+        ("sin conexión", "No se pudo conectar a soporte_test"),
     ],
 )
-def test_integration_needs_a_valid_env_test(results, name, variables):
+def test_integration_stops_if_the_database_is_not_available(results, name, message):
     code, output = results[name]
 
     assert code == 1
-    assert f"Revisa: {variables}." in output
+    assert message in output
     assert "passed" not in output
     assert COMPLETE not in output
     assert "clave-visible" not in output

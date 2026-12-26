@@ -1,6 +1,6 @@
 # Backend
 
-API del sistema de soporte técnico, desarrollada con Python y FastAPI. Por ahora incluye la estructura base, la configuración, el endpoint `/health`, la conexión a PostgreSQL y la configuración de Alembic. Todavía no hay tablas.
+API del sistema de soporte técnico, desarrollada con Python y FastAPI. Por ahora incluye la estructura base, la configuración, el endpoint `/health`, la conexión a PostgreSQL, los modelos de organizaciones (proveedoras, clientes, RUC y direcciones) y su migración.
 
 ## Requisitos
 
@@ -168,17 +168,41 @@ Si el puerto 8000 está ocupado, añade `--port 8001` al comando y usa ese núme
 
 Si `/docs` responde `404`, comprueba que exista `.env` y que `DOCS_ENABLED` sea `true`; después, reinicia la API.
 
-## 5. Comprobar la conexión y las migraciones
+## 5. Migraciones
 
-Alembic registra los cambios de estructura de la base de datos. Este comando se conecta a la base indicada en `.env` y muestra la última migración aplicada, sin modificar nada:
+Una migración describe un cambio en la estructura de la base de datos. Alembic las aplica en orden y anota la última en la tabla `alembic_version`. Este comando se conecta a la base indicada en `.env` y muestra la última migración aplicada, sin modificar nada:
 
 ```
 python -m alembic current
 ```
 
-Todavía no hay migraciones, así que solo aparecen dos líneas informativas (`INFO`). Si hay un problema de conexión, muestra un error.
+Si no se ha aplicado ninguna, solo aparecen dos líneas informativas (`INFO`). Si hay un problema de conexión, muestra un error.
 
-No crees ni cambies tablas desde pgAdmin: ambas bases deben tener la misma estructura, y para eso se usarán las migraciones.
+| Comando | Efecto en la base indicada en `.env` |
+|---|---|
+| `python -m alembic current` | Ninguno: solo consulta |
+| `python -m alembic upgrade head` | Aplica las migraciones pendientes |
+| `python -m alembic downgrade base` | **Elimina todas las tablas de la aplicación y sus datos**. Alembic conserva su tabla de control, `alembic_version`, pero vacía |
+| `python -m alembic check` y `python -m alembic revision --autogenerate` | Comparan los modelos con la base. Si no hay migraciones aplicadas, crean la tabla `alembic_version` |
+
+La base de pruebas no necesita estos comandos: las pruebas le aplican las migraciones.
+
+No crees ni cambies tablas desde pgAdmin: ambas bases deben tener la misma estructura, y para eso están las migraciones.
+
+### Requisito del servidor: `pg_c_utf8`
+
+Una proveedora no puede tener dos clientes cuyo nombre solo se diferencie en las mayúsculas, como «Bodega Ñandú» y «BODEGA ÑANDÚ». Las tildes y la ñ sí distinguen: «Peña» y «Pena» son nombres diferentes. Para comparar igual en cualquier servidor, el índice usa la colación `pg_c_utf8`, incluida en PostgreSQL desde la versión 17. Solo funciona en bases con codificación `UTF8`.
+
+La comparación está pensada para nombres en español. No garantiza la equivalencia completa en todos los alfabetos ni entre todas las representaciones Unicode:
+
+- Algunas letras no se emparejan con su mayúscula. Por ejemplo, «ΟΣ» y «ος», en griego, se admiten como nombres distintos.
+- Un mismo carácter puede guardarse de varias formas. «Ñ» puede ser un solo carácter o una «N» seguida de una tilde: se ven igual, pero cuentan como nombres distintos.
+
+**Todavía no se ha comprobado en Cloud SQL.** Antes de desplegar, ejecuta allí esta consulta en la base que se vaya a usar. Debe devolver `UTF8` y `bodega ñandú`; si da un error, la migración no podrá aplicarse:
+
+```sql
+SELECT current_setting('server_encoding'), lower('BODEGA ÑANDÚ' COLLATE "pg_c_utf8");
+```
 
 ## 6. Ejecutar las pruebas
 
@@ -188,7 +212,7 @@ python -m pytest
 
 Es la verificación completa. PostgreSQL debe estar en ejecución; la API, no. Si falta `.env.test` o no es válido, la ejecución se detiene con un error que indica qué revisar.
 
-Las pruebas solo pueden conectarse a `soporte_test` con el usuario `soporte_test_app`.
+Las pruebas solo pueden conectarse a `soporte_test` con el usuario `soporte_test_app`. Al empezar eliminan sus tablas y las vuelven a crear, así que **no guardes datos en esa base**.
 
 Para ejecutar únicamente las pruebas que no necesitan PostgreSQL ni `.env.test`:
 
@@ -205,6 +229,18 @@ La última parte del resultado indica qué se comprobó:
 
 Para que un fallo no muestre la contraseña de `.env.test`, las pruebas desactivan las opciones de pytest que imprimen variables: `--showlocals`, `--full-trace` y `--tb=long`.
 
+### Bloqueo de la base de pruebas
+
+Solo puede haber una ejecución con PostgreSQL a la vez. La primera reserva `soporte_test` con un bloqueo de PostgreSQL, que se libera al terminar, aunque falle o se interrumpa. Si inicias otra mientras tanto, se detiene enseguida sin modificar nada: espera a que termine la primera. Las pruebas que no necesitan PostgreSQL no usan el bloqueo.
+
+El bloqueo pertenece a una conexión. Si esta se corta, por ejemplo porque se reinicia PostgreSQL, el bloqueo se pierde. Por eso se comprueba antes de cada prueba con PostgreSQL y antes de cada consulta y confirmación de cambios hechas con SQLAlchemy, incluidas las migraciones y la limpieza. Si se perdió, la ejecución se detiene sin limpiar la base y no intenta recuperarlo. Vuelve a ejecutar las pruebas: al empezar, dejan la base limpia.
+
+La protección reduce el riesgo, pero no es absoluta:
+
+- Queda un intervalo entre cada comprobación y la operación que la sigue, sin una duración máxima garantizada. Si el bloqueo se pierde en ese intervalo, la operación puede completarse mientras otra ejecución ya usa la base. Las dos podrían interferirse y dar resultados falsos.
+- Si se pierde durante una consulta larga, no se detecta hasta la siguiente comprobación.
+- Solo coordina ejecuciones de estas pruebas. No impide cambios hechos desde pgAdmin, `psql` o Alembic.
+
 ## Errores frecuentes
 
 | Mensaje | Causa y solución |
@@ -213,6 +249,9 @@ Para que un fallo no muestre la contraseña de `.env.test`, las pruebas desactiv
 | `Value should have at least 1 item` en `db_password` | `DB_PASSWORD` está vacía |
 | `Extra inputs are not permitted` | Hay un nombre mal escrito en `.env` |
 | `Falta backend/.env.test o su configuración no es válida` | Crea `.env.test` o corrige las variables que indica el mensaje. Debe apuntar a `soporte_test` con `soporte_test_app` |
+| `Otra ejecución de las pruebas está usando soporte_test` | Hay otras pruebas en marcha, quizá en otra terminal o en VS Code. Espera a que terminen o detenlas |
+| `Se perdió el bloqueo de soporte_test` | Se cortó la conexión que reservaba la base, quizá por un reinicio de PostgreSQL. Vuelve a ejecutar las pruebas |
+| `No se pudo conectar a soporte_test` | El resto del mensaje indica la causa. Las más frecuentes están en las filas siguientes |
 | `password authentication failed` o «la autentificación password falló» | La contraseña no corresponde al usuario. Comprueba que no estén intercambiadas |
 | `permission denied for database` o «permiso denegado a la base de datos» | El usuario no corresponde a esa base |
 | `Connection refused` | PostgreSQL está detenido. Compruébalo con `Get-Service postgresql-x64-18` e inícialo, como administrador, con `Start-Service postgresql-x64-18` |
@@ -228,10 +267,11 @@ backend/
 ├── app/
 │   ├── main.py            # Crea la aplicación FastAPI
 │   ├── core/config.py     # Lee y valida las variables de entorno
-│   ├── db/base.py         # Clase base de los futuros modelos
-│   ├── db/session.py      # Motor y sesiones de SQLAlchemy
+│   ├── db/base.py         # Clase base de los modelos y nombres de las restricciones
+│   ├── db/session.py      # Motor y sesiones de SQLAlchemy, en UTC
+│   ├── models/            # Tablas: proveedoras, clientes, RUC y direcciones
 │   └── api/health.py      # Endpoint /health
-├── migrations/            # Alembic; versions/ guardará las migraciones
+├── migrations/            # Alembic; las migraciones están en versions/
 ├── tests/                 # Pruebas automatizadas
 ├── .env.example           # Plantilla para desarrollo
 ├── .env.test.example      # Plantilla para pruebas

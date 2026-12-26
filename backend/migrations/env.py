@@ -5,6 +5,7 @@ from logging.config import fileConfig
 from alembic import context
 from alembic.util import CommandError
 
+import app.models  # noqa: F401  Registra las tablas en Base.metadata.
 from app.core.config import Settings
 from app.db.base import Base
 from app.db.session import create_database_engine

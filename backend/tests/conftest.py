@@ -1,14 +1,17 @@
 """Preparación común de las pruebas."""
 
 import os
+from contextlib import ExitStack
 from pathlib import Path
 
 import httpx
+import psycopg
 import pytest
-from sqlalchemy import Engine, event
+from sqlalchemy import Engine, event, text
 
 from app.core.config import Settings
 from app.db.session import create_database_engine
+from db_lock import DatabaseInUse, DatabaseLock, LockLost, exclusive_test_database
 from db_settings import DatabaseTestSettings
 from pydantic import ValidationError
 
@@ -68,6 +71,42 @@ def pytest_configure(config):
 
 # --- Pruebas de integración ---
 
+# Bloqueo de esta ejecución. Es None si ninguna prueba elegida usa PostgreSQL.
+_run_lock: DatabaseLock | None = None
+
+
+def _require_lock():
+    """Detiene toda la ejecución si ya no tiene la base reservada."""
+    if _run_lock is None:
+        return
+    try:
+        _run_lock.check()
+    except LockLost:
+        pytest.exit(
+            "Se perdió el bloqueo de soporte_test: otra ejecución pudo empezar a"
+            " usarla. Las pruebas se detienen sin limpiar la base, y sus resultados no"
+            " son válidos. Vuelve a ejecutarlas desde el principio.",
+            returncode=1,
+        )
+
+
+@event.listens_for(Engine, "before_cursor_execute")
+def _check_lock_before_each_statement(*_):
+    """Incluye las migraciones y la limpieza, que también usan motores."""
+    _require_lock()
+
+
+@event.listens_for(Engine, "commit")
+def _check_lock_before_each_commit(connection):
+    """Si el bloqueo se perdió durante la transacción, sus cambios no se guardan."""
+    _require_lock()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    if item.get_closest_marker("integration"):
+        _require_lock()
+
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items):
@@ -78,14 +117,20 @@ def pytest_collection_modifyitems(items):
 
 
 def pytest_collection_finish(session):
-    """Detiene la ejecución si hacen falta las credenciales y no son válidas."""
+    """Prepara el uso de PostgreSQL, si alguna prueba elegida lo necesita.
+
+    Detiene la ejecución si las credenciales no son válidas, si no hay conexión o si
+    otra ejecución está usando la base. Ocurre antes de ejecutar ninguna prueba.
+    """
+    global _run_lock
+
     if session.config.option.collectonly:
         return
     if not any(item.get_closest_marker("integration") for item in session.items):
         return
 
     try:
-        DatabaseTestSettings()
+        settings = DatabaseTestSettings()
     except ValidationError as error:
         # Solo se muestran los nombres de las variables, nunca sus valores.
         names = ", ".join(str(e["loc"][0]).upper() for e in error.errors())
@@ -96,6 +141,21 @@ def pytest_collection_finish(session):
             ' python -m pytest -m "not integration"',
             returncode=1,
         )
+
+    lock = ExitStack()
+    try:
+        _run_lock = lock.enter_context(exclusive_test_database(settings))
+    except DatabaseInUse:
+        pytest.exit(
+            "Otra ejecución de las pruebas está usando soporte_test. Espera a que"
+            " termine y vuelve a intentarlo. No se ha modificado nada.",
+            returncode=1,
+        )
+    except psycopg.OperationalError as error:
+        pytest.exit(f"No se pudo conectar a soporte_test: {error}", returncode=1)
+    # pytest lo ejecuta al final de todo, después de la limpieza de las fixtures y
+    # también si la ejecución se interrumpe.
+    session.config.add_cleanup(lock.close)
 
 
 def _partial_reasons(session, stats):
@@ -151,10 +211,19 @@ def make_client():
     return _make_client
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def database_settings():
     """Configuración de la base de pruebas. Usarla marca la prueba como integration."""
-    return DatabaseTestSettings()
+    yield DatabaseTestSettings()
+    # Última comprobación: cubre lo ocurrido desde la última consulta.
+    if _run_lock and not _run_lock.lost:
+        _require_lock()
+
+
+@pytest.fixture(scope="session")
+def database_lock(database_settings):
+    """Bloqueo de esta ejecución. Si se perdió, no se debe limpiar la base."""
+    return _run_lock
 
 
 @pytest.fixture
@@ -163,3 +232,42 @@ def database_engine(database_settings):
     engine = create_database_engine(database_settings)
     yield engine
     engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def migrated_engine(database_settings, database_lock):
+    """Motor de la base de pruebas, con las tablas recién creadas.
+
+    Las elimina antes por si una ejecución interrumpida dejó datos. Al terminar
+    comprueba que las pruebas no hayan dejado ninguno.
+    """
+    from alembic import command
+    from migration_tools import alembic_config
+
+    from app.db.base import Base
+
+    config = alembic_config(database_settings)
+    command.downgrade(config, "base")
+    command.upgrade(config, "head")
+    engine = create_database_engine(database_settings)
+    yield engine
+
+    if database_lock.lost:
+        engine.dispose()
+        return
+    with engine.connect() as connection:
+        leftovers = [
+            table
+            for table in Base.metadata.tables
+            if connection.scalar(text(f"SELECT EXISTS (SELECT FROM {table})"))
+        ]
+    engine.dispose()
+    assert not leftovers, f"Las pruebas dejaron datos en: {leftovers}"
+
+
+@pytest.fixture
+def connection(migrated_engine):
+    """Conexión cuyos cambios se deshacen al terminar la prueba."""
+    with migrated_engine.connect() as connection:
+        yield connection
+        connection.rollback()

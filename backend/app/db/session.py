@@ -43,7 +43,11 @@ def create_database_engine(settings: Settings) -> Engine:
         pool_pre_ping=True,
         # Los errores y registros no muestran los valores de las consultas.
         hide_parameters=True,
-        connect_args={"connect_timeout": CONNECT_TIMEOUT},
+        connect_args={
+            "connect_timeout": CONNECT_TIMEOUT,
+            # Las fechas llegan siempre en UTC, sea cual sea la zona del servidor.
+            "options": "-c timezone=UTC",
+        },
     )
 
 

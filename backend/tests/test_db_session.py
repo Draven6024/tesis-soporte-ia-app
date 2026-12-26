@@ -6,6 +6,7 @@ import time
 
 import psycopg
 import pytest
+from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 
 from app.core.config import Settings
@@ -34,6 +35,21 @@ def test_accepts_a_cloud_sql_socket_as_host():
     host = "/cloudsql/proyecto:region:instancia"
 
     assert connection_arguments(Settings(db_host=host))["host"] == host
+
+
+def test_connections_are_configured_in_utc():
+    engine = create_database_engine(Settings())
+    received = {}
+
+    @event.listens_for(engine, "do_connect")
+    def stop_before_connecting(dialect, record, args, arguments):
+        received.update(arguments)
+        raise RuntimeError("Sin conexión real")
+
+    with pytest.raises(RuntimeError, match="Sin conexión real"):
+        engine.connect()
+
+    assert received["options"] == "-c timezone=UTC"
 
 
 def test_password_is_hidden_in_url_and_engine():
