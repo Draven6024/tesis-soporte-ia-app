@@ -377,6 +377,16 @@ La última parte del resultado indica qué se comprobó:
 
 Para que un fallo no muestre la contraseña de `.env.test`, las pruebas desactivan las opciones de pytest que imprimen variables: `--showlocals`, `--full-trace` y `--tb=long`.
 
+### Permisos y aislamiento entre empresas
+
+| Archivo de `tests/` | Contenido |
+|---|---|
+| `access_matrix.py` | Tabla con lo que puede hacer cada rol en cada endpoint, y un escenario con dos proveedoras ficticias |
+| `test_isolation_api.py` | Nadie ve, cuenta ni cambia lo que está fuera de su alcance |
+| `test_role_access_api.py` | Cada permiso por separado, los límites de cada rol y las cuentas suspendidas |
+
+**Al añadir un endpoint con datos de una proveedora**, una prueba falla hasta que figure en la tabla `ACCESS`. Escribe allí quién puede usarlo según los requisitos aprobados, no según lo que haga el código: si se copiara de él, un error parecería correcto. Si recibe datos, añade también una petición de ejemplo en `World.request`.
+
 ### Bloqueo de la base de pruebas
 
 Solo puede haber una ejecución con PostgreSQL a la vez. La primera reserva `soporte_test` con un bloqueo de PostgreSQL, que se libera al terminar, aunque falle o se interrumpa. Si inicias otra mientras tanto, se detiene enseguida sin modificar nada: espera a que termine la primera. Las pruebas que no necesitan PostgreSQL no usan el bloqueo.

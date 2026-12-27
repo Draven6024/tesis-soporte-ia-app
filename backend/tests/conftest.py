@@ -438,3 +438,17 @@ def staff(org, migrated_engine):
             direccion_ruc_id=org["address"],
         )
     return org | {"second": second, "assignment": assignment}
+
+
+@pytest.fixture
+def world(app, migrated_engine, people, monkeypatch):
+    """Dos proveedoras completas, para comprobar permisos y aislamiento.
+
+    Con margen en las esperas: si el disco va lento, un plazo vencido no es un error de
+    permisos. Los plazos reales tienen sus propias pruebas.
+    """
+    from access_matrix import World
+
+    monkeypatch.setattr(changes, "CHANGE_WAIT", 60)
+    monkeypatch.setattr(sessions, "SESSION_WAIT", 60)
+    return World(app, migrated_engine, people)
