@@ -13,6 +13,20 @@ from http.cookies import SimpleCookie
 
 import httpx
 import pytest
+from api_tools import (
+    MOVIL,
+    PC,
+    WEB,
+    WEB_HEADERS,
+    Client,
+    Device,
+    code,
+    credentials,
+    let_time_pass,
+    sessions_of,
+    update,
+    user_of,
+)
 from fastapi.routing import APIRoute
 from integrity_tools import CURRENT, CURRENT_HASH, NEW, USERNAMES, WRONG, email
 from pydantic import SecretStr
@@ -21,7 +35,6 @@ from sqlalchemy.orm import Session
 
 from app.api import auth
 from app.api.security import (
-    CurrentUser,
     DatabaseSession,
     allow_temporary_password,
     require_user,
@@ -31,155 +44,11 @@ from app.core.passwords import hash_password, verify_password
 from app.core.tokens import ACCESS_LIFETIME
 from app.main import create_app
 from app.models import RegistroActividad, Rol, SesionUsuario, Usuario
-from app.services import authentication, reservations, sessions
+from app.services import authentication, reservations
 
 ADMIN, TECNICO, JEFE, TRABAJADOR = Rol
 HOUR = timedelta(hours=1)
-PC, MOVIL = "PC", "MOVIL"
 every_device = pytest.mark.parametrize("device", [PC, MOVIL])
-
-WEB = "https://web.example"
-WEB_HEADERS = {"Origin": WEB, "X-Soporte-Web": "1"}
-
-
-@pytest.fixture
-def app(migrated_engine, people):
-    """La API real, conectada a la base de pruebas."""
-    app = create_app(ApiSettings(web_origins=WEB))
-    app.state.engine = migrated_engine
-
-    @app.get("/prueba")
-    def protected(current: CurrentUser):
-        return {"usuario": current.access.usuario_id}
-
-    return app
-
-
-class Client:
-    """Envía peticiones a la API sin abrir un servidor, y conserva las cookies."""
-
-    def __init__(self, app, address="127.0.0.1"):
-        # Si un error saliera de la API, este transporte lo lanzaría en la prueba.
-        self.transport = httpx.ASGITransport(app=app, client=(address, 1))
-        self.cookies, self.headers = httpx.Cookies(), {}
-
-    def request(self, method, path, *, headers=None, **content):
-        async def send():
-            async with httpx.AsyncClient(
-                transport=self.transport,
-                base_url="https://api.example",
-                cookies=self.cookies,
-                headers=self.headers,
-            ) as client:
-                response = await client.request(
-                    method, path, headers=headers, **content
-                )
-                self.cookies = client.cookies
-                return response
-
-        return asyncio.run(send())
-
-
-class Device:
-    """Un navegador o un teléfono: recuerda sus tokens como lo haría la aplicación."""
-
-    def __init__(self, app, kind):
-        self.kind = kind
-        self.http = Client(app)
-        self.headers = WEB_HEADERS if kind == PC else {}
-        self.access = self.refresh_token = None
-
-    def call(self, method, path, body=None, **headers):
-        auth = {"Authorization": f"Bearer {self.access}"} if self.access else {}
-        return self.http.request(
-            method, path, json=body, headers=self.headers | auth | headers
-        )
-
-    def _remember(self, response):
-        if response.status_code == 200:
-            self.access = response.json()["access_token"]
-            self.refresh_token = response.json().get("refresh_token")
-        return response
-
-    def login(self, identifier=email(JEFE), password=CURRENT, **options):
-        body = credentials(identifier, password, self.kind) | options
-        return self._remember(self.call("POST", "/auth/login", body))
-
-    def refresh(self):
-        body = {"refresh_token": self.refresh_token} if self.kind == MOVIL else None
-        return self._remember(self.call("POST", "/auth/refresh", body))
-
-    def change_password(self, current=CURRENT, new=NEW):
-        body = {
-            "contrasena_actual": current.get_secret_value(),
-            "contrasena_nueva": new.get_secret_value(),
-        }
-        return self.call("POST", "/auth/password", body)
-
-    def me(self):
-        return self.call("GET", "/auth/me")
-
-    @property
-    def cookie(self):
-        return self.http.cookies.get("refresh_token")
-
-
-def credentials(identifier, password, kind):
-    return {
-        "identificador": identifier,
-        "contrasena": password.get_secret_value(),
-        "tipo_dispositivo": kind,
-    }
-
-
-@pytest.fixture
-def connect(app):
-    """Abre un dispositivo con la sesión iniciada."""
-
-    def _connect(kind, **options):
-        device = Device(app, kind)
-        assert device.login(**options).status_code == 200
-        return device
-
-    return _connect
-
-
-@pytest.fixture
-def db(migrated_engine):
-    """Otra conexión: solo ve lo que ya está confirmado."""
-    with Session(migrated_engine) as session:
-        yield session
-
-
-def sessions_of(db, user_id):
-    db.rollback()
-    query = select(SesionUsuario).filter_by(usuario_id=user_id)
-    return db.scalars(query.order_by(SesionUsuario.id)).all()
-
-
-def user_of(db, user_id):
-    db.rollback()
-    return db.get_one(Usuario, user_id)
-
-
-def update(db, query, **values):
-    db.rollback()
-    db.execute(text(query), values)
-    db.commit()
-
-
-def let_time_pass(db, elapsed):
-    update(
-        db,
-        "UPDATE sesion_usuario SET fecha_creacion = fecha_creacion - :t,"
-        " fecha_expiracion = fecha_expiracion - :t,"
-        " fecha_ultima_actividad = fecha_ultima_actividad - :t",
-        t=elapsed,
-    )
-
-
-def code(response):
-    return response.status_code, response.json()["codigo"]
 
 
 def cookie_attributes(response):
@@ -294,7 +163,7 @@ def test_the_restriction_applies_to_sessions_already_open(connect, people, db):
 
 # Únicos endpoints sin sesión y únicos que admiten una contraseña temporal. Añadir otro
 # exige escribirlo aquí: nadie puede dejar un endpoint abierto por olvido.
-PUBLIC = {"/health", "/auth/login", "/auth/refresh"}
+PUBLIC = {"/health", "/auth/login", "/auth/refresh", "/auth/recovery"}
 ANY_PASSWORD = {"/auth/logout", "/auth/activity", "/auth/me", "/auth/password"}
 
 
@@ -331,6 +200,42 @@ def test_protected_endpoints_reject_requests_without_a_session(app):
             ("GET", "/auth/me"),
             ("POST", "/auth/activity"),
             ("POST", "/auth/logout"),
+            ("GET", "/auth/sessions"),
+            ("POST", "/auth/sessions/close-others"),
+            ("GET", "/permissions"),
+            ("PATCH", "/permissions"),
+            ("GET", "/clients"),
+            ("POST", "/clients"),
+            ("GET", "/clients/1"),
+            ("PATCH", "/clients/1"),
+            ("GET", "/clients/1/rucs"),
+            ("POST", "/clients/1/rucs"),
+            ("PATCH", "/rucs/1"),
+            ("GET", "/rucs/1/addresses"),
+            ("POST", "/rucs/1/addresses"),
+            ("PATCH", "/addresses/1"),
+            ("GET", "/technicians"),
+            ("POST", "/technicians"),
+            ("GET", "/clients/1/managers"),
+            ("POST", "/clients/1/managers"),
+            ("GET", "/clients/1/workers"),
+            ("POST", "/clients/1/workers"),
+            ("GET", "/users/1"),
+            ("PATCH", "/users/1"),
+            ("POST", "/users/1/email-correction"),
+            ("GET", "/users/1/addresses"),
+            ("PUT", "/users/1/addresses"),
+            ("POST", "/clients/1/deactivate"),
+            ("POST", "/clients/1/reactivate"),
+            ("POST", "/rucs/1/deactivate"),
+            ("POST", "/rucs/1/reactivate"),
+            ("POST", "/addresses/1/deactivate"),
+            ("POST", "/addresses/1/reactivate"),
+            ("POST", "/users/1/deactivate"),
+            ("POST", "/users/1/reactivate"),
+            ("POST", "/users/1/recovery-link"),
+            ("POST", "/users/1/recovery-link/revoke"),
+            ("POST", "/auth/username"),
         ):
             response = client.request(method, path, headers=headers)
             assert code(response) == (401, "SESION_INVALIDA")
@@ -747,6 +652,7 @@ def test_cors_only_allows_the_configured_origins(app):
         denied = preflight(app, origin)
         assert denied.status_code == 400
         assert "access-control-allow-origin" not in denied.headers
+    assert preflight(app, WEB, method="PATCH").status_code == 200
     assert preflight(app, WEB, method="DELETE").status_code == 400
     assert preflight(app, WEB, headers="x-otra").status_code == 400
 
@@ -917,11 +823,16 @@ def test_the_documentation_describes_the_api():
 
     assert {path for path in schema["paths"] if path.startswith("/auth")} == {
         "/auth/login",
+        "/auth/recovery",
         "/auth/refresh",
         "/auth/logout",
         "/auth/activity",
         "/auth/me",
         "/auth/password",
+        "/auth/sessions",
+        "/auth/username",
+        "/auth/sessions/{id}/close",
+        "/auth/sessions/close-others",
     }
     login = schema["paths"]["/auth/login"]["post"]
     assert [p["name"] for p in login["parameters"]] == ["X-Soporte-Web"]

@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import ApiSettings, Settings
 from app.db.session import create_database_engine
-from app.services import authentication, reservations, sessions
+from app.services import authentication, changes, reservations, sessions
 from db_lock import DatabaseInUse, DatabaseLock, LockLost, exclusive_test_database
 from db_settings import DatabaseTestSettings
 from pydantic import ValidationError
@@ -313,6 +313,53 @@ def people(migrated_engine, saved):
 
 
 @pytest.fixture
+def app(migrated_engine, people):
+    """La API real, conectada a la base de pruebas."""
+    from api_tools import WEB
+
+    from app.api.security import CurrentUser
+    from app.main import create_app
+
+    app = create_app(ApiSettings(web_origins=WEB))
+    app.state.engine = migrated_engine
+
+    @app.get("/prueba")
+    def protected(current: CurrentUser):
+        return {"usuario": current.access.usuario_id}
+
+    return app
+
+
+@pytest.fixture
+def connect(app):
+    """Abre un dispositivo con la sesión iniciada."""
+    from api_tools import Device
+
+    def _connect(kind, *args, **options):
+        device = Device(app, kind)
+        assert device.login(*args, **options).status_code == 200
+        return device
+
+    return _connect
+
+
+@pytest.fixture
+def db(migrated_engine):
+    """Otra conexión: solo ve lo que ya está confirmado."""
+    with Session(migrated_engine) as session:
+        yield session
+
+
+@pytest.fixture
+def acting(migrated_engine, people):
+    """Sesiones abiertas del personal de soporte, para llamar a los servicios."""
+    from api_tools import acting_as
+
+    staff = ("ADMINISTRADOR_SOPORTE", "second_admin", "TECNICO")
+    return {key: acting_as(migrated_engine, people[key]) for key in staff}
+
+
+@pytest.fixture
 def separate_processes(monkeypatch):
     """Cada operación actúa como si estuviera en otro proceso, y espera sin prisa.
 
@@ -322,3 +369,72 @@ def separate_processes(monkeypatch):
     monkeypatch.setattr(authentication, "LOGIN_WAIT", 60)
     monkeypatch.setattr(authentication, "CHANGE_WAIT", 60)
     monkeypatch.setattr(sessions, "SESSION_WAIT", 60)
+
+
+@pytest.fixture
+def patient(monkeypatch):
+    """Como en procesos distintos: solo coordina PostgreSQL, y sin prisa."""
+    monkeypatch.setattr(reservations, "_in_turn", lambda *_: nullcontext())
+    monkeypatch.setattr(changes, "CHANGE_WAIT", 60)
+
+
+@pytest.fixture
+def org(migrated_engine, people):
+    """Los dos clientes de people, cada uno con un RUC y una dirección."""
+    from api_tools import RUC_3
+    from integrity_tools import RUC_X, insert
+
+    data = dict(people)
+    with migrated_engine.begin() as connection:
+        for key, number in (("client", RUC_X), ("other_client", RUC_3)):
+            ruc = insert(
+                connection,
+                "ruc",
+                empresa_proveedora_id=people["id"],
+                cliente_empresarial_id=people[key],
+                numero_ruc=number,
+            )
+            address = insert(connection, "direccion_ruc", ruc_id=ruc)
+            prefix = "" if key == "client" else "other_"
+            data |= {prefix + "ruc": ruc, prefix + "address": address}
+    return data
+
+
+@pytest.fixture
+def foreign(migrated_engine, people):
+    """Otra proveedora con un cliente, un RUC y una dirección."""
+    from api_tools import RUC_1
+    from integrity_tools import RUC_B, create_provider, insert
+
+    with Session(migrated_engine) as session, session.begin():
+        data = create_provider(session, "b", RUC_B)
+        connection = session.connection()
+        ruc = insert(
+            connection,
+            "ruc",
+            empresa_proveedora_id=data["id"],
+            cliente_empresarial_id=data["client"],
+            numero_ruc=RUC_1,
+        )
+        address = insert(connection, "direccion_ruc", ruc_id=ruc)
+    return data | {"ruc": ruc, "address": address}
+
+
+@pytest.fixture
+def staff(org, migrated_engine):
+    """org, con una dirección más y el trabajador ya asignado a la primera."""
+    from integrity_tools import insert
+
+    with migrated_engine.begin() as connection:
+        second = insert(
+            connection, "direccion_ruc", ruc_id=org["ruc"], direccion="Jr. Dos 2"
+        )
+        assignment = insert(
+            connection,
+            "usuario_direccion",
+            usuario_id=org["TRABAJADOR"],
+            cliente_empresarial_id=org["client"],
+            ruc_id=org["ruc"],
+            direccion_ruc_id=org["address"],
+        )
+    return org | {"second": second, "assignment": assignment}

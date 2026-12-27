@@ -6,6 +6,7 @@ El script se prueba siempre con el motor de soporte_test. Todos los datos son fi
 import logging
 import re
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -162,6 +163,15 @@ def test_invalid_values(column, value):
 def test_limits_and_accents_are_accepted():
     assert clean_value(EmpresaProveedora, "razon_social", "ñ" * 255) == "ñ" * 255
     assert clean_value(Usuario, "apellidos", " Peña Ñahui ") == "Peña Ñahui"
+
+
+def test_accents_are_saved_in_a_single_way():
+    decomposed = unicodedata.normalize("NFD", "Peña")
+    assert decomposed != "Peña"
+    assert clean_value(Usuario, "apellidos", decomposed) == "Peña"
+    # La longitud se cuenta después de unificar.
+    long = unicodedata.normalize("NFD", "ñ" * 255)
+    assert clean_value(EmpresaProveedora, "razon_social", long) == "ñ" * 255
 
 
 def test_the_service_validates_too(engine):

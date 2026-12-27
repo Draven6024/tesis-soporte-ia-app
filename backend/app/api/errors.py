@@ -7,7 +7,7 @@ import psycopg
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -16,11 +16,38 @@ from app.core.passwords import PasswordPolicyError
 from app.services.authentication import (
     InvalidCredentials,
     PasswordAlreadyUsed,
+    UsernameNotAllowed,
     WrongCurrentPassword,
 )
-from app.services.permissions import AccessDenied
+from app.services.changes import (
+    DuplicateClient,
+    DuplicateEmail,
+    DuplicateRuc,
+    DuplicateUsername,
+    InactiveRecord,
+)
+from app.services.fields import InvalidText
+from app.services.organizations import (
+    CorrectionNotConfirmed,
+    LastAddress,
+    LastRucNotConfirmed,
+    OwnRuc,
+    UsersAffected,
+)
+from app.services.permissions import AccessDenied, PermissionNotConfigurable
+from app.services.recovery import InvalidLink, TooManyLinks
 from app.services.reservations import AccountBusy
-from app.services.sessions import InvalidSession
+from app.services.sessions import (
+    CloseCurrentSession,
+    InvalidSession,
+    SessionNotFound,
+)
+from app.services.users import (
+    AddressNotAvailable,
+    IdentityNotConfirmed,
+    MainAddressRequired,
+    NoEmailToCorrect,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +63,25 @@ _REJECTIONS: dict[type[Exception], tuple[int, str]] = {
     WrongCurrentPassword: (400, "CONTRASENA_ACTUAL_INCORRECTA"),
     PasswordPolicyError: (400, "CONTRASENA_NO_CUMPLE"),
     PasswordAlreadyUsed: (400, "CONTRASENA_REPETIDA"),
+    InvalidLink: (400, "ENLACE_INVALIDO"),
+    PermissionNotConfigurable: (400, "PERMISO_NO_CONFIGURABLE"),
+    CorrectionNotConfirmed: (400, "CORRECCION_SIN_CONFIRMAR"),
+    IdentityNotConfirmed: (400, "IDENTIDAD_SIN_CONFIRMAR"),
+    SessionNotFound: (404, "SESION_NO_ENCONTRADA"),
+    CloseCurrentSession: (409, "SESION_ACTUAL"),
+    DuplicateClient: (409, "CLIENTE_DUPLICADO"),
+    DuplicateRuc: (409, "RUC_DUPLICADO"),
+    DuplicateEmail: (409, "CORREO_DUPLICADO"),
+    DuplicateUsername: (409, "NOMBRE_USUARIO_DUPLICADO"),
+    UsernameNotAllowed: (409, "NOMBRE_USUARIO_NO_PERMITIDO"),
+    NoEmailToCorrect: (409, "CUENTA_SIN_CORREO"),
+    AddressNotAvailable: (409, "DIRECCION_NO_DISPONIBLE"),
+    MainAddressRequired: (409, "DIRECCION_PRINCIPAL_OBLIGATORIA"),
+    OwnRuc: (409, "RUC_DE_LA_PROVEEDORA"),
+    LastAddress: (409, "ULTIMA_DIRECCION"),
+    LastRucNotConfirmed: (409, "ULTIMO_RUC_SIN_CONFIRMAR"),
+    InactiveRecord: (409, "REGISTRO_INACTIVO"),
+    TooManyLinks: (429, "DEMASIADOS_ENLACES"),
     AccountBusy: (503, "CUENTA_OCUPADA"),
 }
 
@@ -50,10 +96,35 @@ class ErrorResponse(BaseModel):
 class InvalidField(BaseModel):
     campo: str
     tipo: str
+    # Solo si el texto no cumple una regla de la aplicación.
+    mensaje: str | None = None
+
+
+class AffectedUser(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    rol: str
+    nombres: str
+    apellidos: str
+
+
+class AffectedUsersResponse(ErrorResponse):
+    usuarios: list[AffectedUser]
 
 
 class InvalidDataResponse(ErrorResponse):
     errores: list[InvalidField]
+
+
+# Errores que puede devolver cualquier endpoint protegido, para la documentación.
+COMMON_ERRORS = {
+    401: {"model": ErrorResponse},
+    403: {"model": ErrorResponse},
+    422: {"model": InvalidDataResponse},
+    503: {"model": ErrorResponse},
+}
+CONFLICT = {409: {"model": ErrorResponse}}
 
 
 def _respond_rejection(_: Request, error: Exception) -> JSONResponse:
@@ -65,21 +136,37 @@ def _respond_rejection(_: Request, error: Exception) -> JSONResponse:
     )
 
 
+def _respond_affected_users(_: Request, error: UsersAffected) -> JSONResponse:
+    body = AffectedUsersResponse(
+        detail=str(error),
+        codigo="USUARIOS_AFECTADOS",
+        usuarios=[AffectedUser.model_validate(user) for user in error.usuarios],
+    )
+    return JSONResponse(body.model_dump(), status_code=409)
+
+
+def _message(error: dict) -> str | None:
+    reason = error.get("ctx", {}).get("error")
+    return str(reason) if isinstance(reason, InvalidText) else None
+
+
 def _respond_invalid_data(_: Request, error: RequestValidationError) -> JSONResponse:
     """Dice qué campo falla y por qué, sin repetir su valor.
 
     La respuesta original de FastAPI incluye lo recibido, como una contraseña. Tampoco se
-    usan los mensajes de Pydantic: algunos citan el valor.
+    usan los mensajes de Pydantic: algunos citan el valor. Los de InvalidText, no.
     """
     body = InvalidDataResponse(
         detail="Los datos enviados no son válidos.",
         codigo="DATOS_INVALIDOS",
         errores=[
-            InvalidField(campo=".".join(map(str, e["loc"])), tipo=e["type"])
+            InvalidField(
+                campo=".".join(map(str, e["loc"])), tipo=e["type"], mensaje=_message(e)
+            )
             for e in error.errors()
         ],
     )
-    return JSONResponse(body.model_dump(), status_code=422)
+    return JSONResponse(body.model_dump(exclude_none=True), status_code=422)
 
 
 def _describe(error: BaseException | None) -> str:
@@ -145,4 +232,5 @@ class SafeResponses:
 def add_error_handlers(app: FastAPI) -> None:
     for rejection in _REJECTIONS:
         app.add_exception_handler(rejection, _respond_rejection)
+    app.add_exception_handler(UsersAffected, _respond_affected_users)
     app.add_exception_handler(RequestValidationError, _respond_invalid_data)

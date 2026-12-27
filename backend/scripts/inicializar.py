@@ -10,6 +10,7 @@ no se acepta como argumento ni se escribe en ningún archivo.
 
 import sys
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from threading import Thread
 
@@ -209,12 +210,13 @@ def initialize(engine: Engine) -> int:
     return 1
 
 
-def main() -> int:
+def run(conversation: Callable[[Engine], int], no_arguments: str) -> int:
+    """Comprueba que se pueda conversar, conecta y ejecuta. También en otros scripts."""
     if len(sys.argv) > 1:
-        print(NO_ARGUMENTS)
+        print(no_arguments)
         return 2
 
-    # Si la salida fuera a un archivo o a otro programa, la contraseña acabaría allí.
+    # Si la salida fuera a un archivo o a otro programa, el secreto acabaría allí.
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print("Ejecuta este script directamente en una terminal, sin redirigirlo.")
         return 1
@@ -228,9 +230,13 @@ def main() -> int:
 
     engine = create_database_engine(settings)
     try:
-        return initialize(engine)
+        return conversation(engine)
     finally:
         engine.dispose()
+
+
+def main() -> int:
+    return run(initialize, NO_ARGUMENTS)
 
 
 if __name__ == "__main__":

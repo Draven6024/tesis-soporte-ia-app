@@ -1,6 +1,5 @@
 """Creación de la primera proveedora y de su administrador."""
 
-import re
 from dataclasses import dataclass, field
 
 from alembic.migration import MigrationContext
@@ -19,6 +18,7 @@ from app.models import (
     Rol,
     Usuario,
 )
+from app.services import fields
 from app.services.permissions import CONFIGURABLE, create_default_permissions
 
 # Datos que se piden. Su longitud y si son obligatorios se toman de los modelos.
@@ -26,12 +26,6 @@ PROVIDER_FIELDS = ("razon_social", "ruc", "correo", "telefono", "direccion")
 ADMIN_FIELDS = ("nombres", "apellidos", "correo", "telefono")
 # El modelo admite usuarios sin correo, pero un administrador siempre lo necesita.
 REQUIRED_FOR_ADMIN = {"correo"}
-
-FORMATS = {
-    "ruc": (r"[0-9]{11}", "Debe tener exactamente 11 dígitos."),
-    "correo": (r"[^@\s]+@[^@\s]+", "Debe tener la forma nombre@dominio."),
-}
-
 
 # Espera máxima por otra operación que tenga ocupada la tabla de proveedoras.
 LOCK_TIMEOUT = text("SET LOCAL lock_timeout = '10s'")
@@ -64,25 +58,9 @@ class CreatedAdmin:
 
 
 def clean_value(model: type[Base], column: str, value: str | None) -> str | None:
-    """Quita los espacios de los extremos y valida el dato. Vacío equivale a None."""
-    details = model.__table__.c[column]
-    required = not details.nullable or (
-        model is Usuario and column in REQUIRED_FOR_ADMIN
-    )
-    value = (value or "").strip()
-    if not value:
-        if required:
-            raise ValueError("Es obligatorio.")
-        return None
-    # Tabuladores, saltos de línea y otros caracteres invisibles.
-    if not value.isprintable():
-        raise ValueError("Contiene caracteres no válidos.")
-    pattern, message = FORMATS.get(column, (None, None))
-    if pattern and not re.fullmatch(pattern, value):
-        raise ValueError(message)
-    if len(value) > details.type.length:
-        raise ValueError(f"Admite como máximo {details.type.length} caracteres.")
-    return value
+    """Como la de fields.py, pero exige también lo que necesita un administrador."""
+    required = model is Usuario and column in REQUIRED_FOR_ADMIN
+    return fields.clean_value(model, column, value, required=required)
 
 
 def _clean(model, columns, values: dict[str, str | None]) -> dict[str, str | None]:

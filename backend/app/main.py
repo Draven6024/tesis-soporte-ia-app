@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import auth, health
+from app.api import auth, health, organizations, permissions, sessions, users
 from app.api.errors import SafeResponses, add_error_handlers
 from app.api.security import WEB_HEADER
 from app.core.config import ApiSettings
@@ -48,11 +48,15 @@ def create_app(settings: ApiSettings) -> FastAPI:
         allow_origins=settings.web_origins,
         # Permite a esos orígenes, y solo a ellos, usar la cookie.
         allow_credentials=True,
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "PATCH", "PUT"],
         allow_headers=["Authorization", "Content-Type", WEB_HEADER],
     )
     app.include_router(health.router)
     app.include_router(auth.router)
+    app.include_router(sessions.router)
+    app.include_router(permissions.router)
+    app.include_router(organizations.router)
+    app.include_router(users.router)
 
     return app
 

@@ -195,7 +195,10 @@ def lock_active_organizations(
             raise AccessDenied
 
 
-def _is_granted(session: Session, access: Access, permiso: Permiso) -> bool:
+def _is_granted(
+    session: Session, access: Access, permiso: Permiso, *, lock: bool = False
+) -> bool:
+    """Con lock, nadie puede retirar el permiso hasta que termine la transacción."""
     if access.rol is Rol.ADMINISTRADOR_SOPORTE:
         return True
     # También descarta una fila escrita por error en la tabla.
@@ -206,16 +209,16 @@ def _is_granted(session: Session, access: Access, permiso: Permiso) -> bool:
     if access.rol is Rol.TECNICO:
         # Sin poder consultar los clientes, sus demás permisos no tienen efecto.
         needed.add(Permiso.CLIENTES_CONSULTAR)
-    enabled = session.scalars(
-        select(PermisoRol.permiso).where(
-            PermisoRol.empresa_proveedora_id == access.empresa_proveedora_id,
-            PermisoRol.rol == access.rol,
-            PermisoRol.permiso.in_(needed),
-            PermisoRol.habilitado,
-        )
+    query = select(PermisoRol.permiso).where(
+        PermisoRol.empresa_proveedora_id == access.empresa_proveedora_id,
+        PermisoRol.rol == access.rol,
+        PermisoRol.permiso.in_(needed),
+        PermisoRol.habilitado,
     )
+    if lock:
+        query = query.with_for_update(read=True)
     # Si falta una fila, el permiso está denegado.
-    return needed <= set(enabled)
+    return needed <= set(session.scalars(query))
 
 
 def _can_reach_client(session: Session, access: Access, client_id: int) -> bool:
@@ -253,6 +256,72 @@ def require_permission(
     return access
 
 
+def require_client_access(
+    session: Session, usuario_id: int, *, cliente_empresarial_id: int | None = None
+) -> Access:
+    """Exige poder consultar los datos de los clientes o, si se indica, los de uno.
+
+    El jefe siempre puede ver los de su empresa: no es un permiso configurable.
+    """
+    access = active_user(session, usuario_id)
+    if access.rol is not Rol.JEFE_MYPE and not _is_granted(
+        session, access, Permiso.CLIENTES_CONSULTAR
+    ):
+        raise AccessDenied
+    if cliente_empresarial_id is not None and not _can_reach_client(
+        session, access, cliente_empresarial_id
+    ):
+        raise AccessDenied
+    return access
+
+
+def lock_for_change(
+    session: Session,
+    usuario_id: int,
+    permiso: Permiso,
+    limit_wait: Callable[[], None],
+    *,
+    cliente_empresarial_id: int | None = None,
+) -> tuple[Access, ClienteEmpresarial | None]:
+    """Reserva lo necesario para un cambio y comprueba el permiso después de esperar.
+
+    Orden de los bloqueos: proveedora, cliente, usuario y sus permisos. Quien llama
+    bloquea lo demás después. Con otro orden, dos operaciones podrían esperarse la una a
+    la otra. Retirar un permiso espera a las operaciones que ya lo están usando.
+
+    Al reservar el cliente, los cambios de todo lo suyo se hacen de uno en uno.
+    limit_wait es la función de reserved().
+    """
+    provider_id = active_user(session, usuario_id).empresa_proveedora_id
+    limit_wait()
+    _lock_active_provider(session, provider_id)
+    client = None
+    if cliente_empresarial_id is not None:
+        limit_wait()
+        client = session.scalar(
+            select(ClienteEmpresarial)
+            .where(
+                ClienteEmpresarial.id == cliente_empresarial_id,
+                ClienteEmpresarial.empresa_proveedora_id == provider_id,
+            )
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
+    # Se lee otra vez: pudo cambiar mientras se esperaba.
+    limit_wait()
+    access = active_user(session, usuario_id, lock=True)
+    limit_wait()
+    if access.empresa_proveedora_id != provider_id or not _is_granted(
+        session, access, permiso, lock=True
+    ):
+        raise AccessDenied
+    if cliente_empresarial_id is not None and (
+        client is None or not _can_reach_client(session, access, client.id)
+    ):
+        raise AccessDenied
+    return access, client
+
+
 def create_default_permissions(session: Session, empresa_proveedora_id: int) -> None:
     """Crea los permisos de una proveedora nueva, todos habilitados."""
     session.add_all(
@@ -268,8 +337,37 @@ def create_default_permissions(session: Session, empresa_proveedora_id: int) -> 
     session.flush()
 
 
+def list_role_permissions(
+    session: Session, usuario_id: int
+) -> list[tuple[Rol, Permiso, bool]]:
+    """Permisos configurables de la proveedora del administrador, y si están habilitados.
+
+    Muestra lo que se aplica de verdad: si falta una fila, el permiso está denegado.
+    """
+    admin = require_permission(session, usuario_id, Permiso.PERMISOS_GESTIONAR)
+    rows = session.execute(
+        select(PermisoRol.rol, PermisoRol.permiso).where(
+            PermisoRol.empresa_proveedora_id == admin.empresa_proveedora_id,
+            PermisoRol.habilitado,
+        )
+    )
+    enabled = {tuple(row) for row in rows}
+    return [
+        (rol, permiso, (rol, permiso) in enabled)
+        for rol in CONFIGURABLE
+        for permiso in Permiso
+        if permiso in CONFIGURABLE[rol]
+    ]
+
+
 def change_role_permission(
-    session: Session, usuario_id: int, *, rol: Rol, permiso: Permiso, habilitado: bool
+    session: Session,
+    usuario_id: int,
+    *,
+    rol: Rol,
+    permiso: Permiso,
+    habilitado: bool,
+    limit_wait: Callable[[], None] = lambda: None,
 ) -> bool:
     """Habilita o deshabilita un permiso de un rol y lo anota en la auditoría.
 
@@ -277,28 +375,21 @@ def change_role_permission(
     Devuelve False, sin anotar nada, si el permiso ya tenía ese valor.
 
     No confirma los cambios: el cambio y su anotación pertenecen a la transacción de
-    quien llama, y se guardan o se descartan juntos.
+    quien llama, y se guardan o se descartan juntos. limit_wait es la función de
+    reserved(): sin ella, las esperas no tienen límite.
     """
     # Si algo falla entre el cambio y su anotación, se deshacen ambos, aunque quien
     # llama capture el error y confirme el resto de su trabajo.
     with session.begin_nested():
-        # Orden de los bloqueos: proveedora, usuario y permiso. Toda operación que
-        # suspenda una proveedora o desactive a un usuario debe seguir el mismo orden,
-        # bloqueando antes la fila de la proveedora. Con otro orden, dos operaciones
-        # podrían quedarse esperando la una a la otra.
-        provider_id = active_user(session, usuario_id).empresa_proveedora_id
-        _lock_active_provider(session, provider_id)
-        # Se lee otra vez: pudo cambiar mientras se esperaba.
-        admin = active_user(session, usuario_id, lock=True)
-        if admin.empresa_proveedora_id != provider_id or not _is_granted(
-            session, admin, Permiso.PERMISOS_GESTIONAR
-        ):
-            raise AccessDenied
+        admin, _ = lock_for_change(
+            session, usuario_id, Permiso.PERMISOS_GESTIONAR, limit_wait
+        )
         if permiso not in CONFIGURABLE.get(rol, frozenset()):
             raise PermissionNotConfigurable(rol, permiso)
 
         # Con la fila bloqueada, el valor anterior es el real aunque otro administrador
         # la cambie a la vez. populate_existing descarta lo que hubiera en memoria.
+        limit_wait()
         row = session.scalar(
             select(PermisoRol)
             .where(

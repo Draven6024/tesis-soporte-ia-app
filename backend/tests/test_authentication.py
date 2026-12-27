@@ -5,6 +5,7 @@ import logging
 import secrets
 import time
 import traceback
+import unicodedata
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -212,6 +213,16 @@ UNKNOWN = [
     "%@a.example",
     "' OR 1=1 --",
 ]
+
+
+def test_accents_can_be_written_in_two_ways(session, a):
+    user = session.get_one(Usuario, a[JEFE])
+    user.correo = "peña@bodega.example"
+    session.commit()
+
+    login = enter(session, unicodedata.normalize("NFD", user.correo))
+
+    assert login.debe_cambiar_contrasena is False
 
 
 @pytest.mark.parametrize("identifier", UNKNOWN)
@@ -689,7 +700,7 @@ def test_the_right_password_does_not_enter_during_the_fifth_failure(
     (result,) = at_the_same_time(
         migrated_engine,
         lambda s: authentication._count_attempt(
-            s, people[JEFE], CURRENT_HASH, matches=False
+            s, people[JEFE], email(JEFE), CURRENT_HASH, matches=False
         ),
         login(),
     )

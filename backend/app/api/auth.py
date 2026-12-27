@@ -5,21 +5,22 @@ no detener a los demás usuarios. Los que calculan hashes son async para esperar
 y la pausa de los rechazos, sin ocupar un hilo ni una conexión.
 """
 
-from collections.abc import Callable
 from datetime import datetime
 from time import monotonic
 from typing import Annotated, Self
 
 import anyio
-from anyio.lowlevel import RunVar
 from fastapi import APIRouter, Cookie, Request, Response
 from pydantic import BaseModel, Field, SecretStr, model_validator
 
-from app.api.errors import ErrorResponse, InvalidDataResponse
+from app.api.errors import COMMON_ERRORS, CONFLICT, ErrorResponse
+from app.api.hashing import run_hashing
+from app.api.pages import clean
 from app.api.security import (
     AUTH_PATH,
     COOKIE,
     CurrentChannel,
+    CurrentUser,
     DatabaseSession,
     Key,
     UserWithAnyPassword,
@@ -28,7 +29,13 @@ from app.api.security import (
 )
 from app.core.tokens import ACCESS_LIFETIME
 from app.models import Rol, Usuario
-from app.services.authentication import InvalidCredentials, change_password, log_in
+from app.services.authentication import (
+    InvalidCredentials,
+    change_password,
+    change_username,
+    log_in,
+    recover_password,
+)
 from app.services.sessions import (
     InvalidSession,
     SessionTokens,
@@ -37,16 +44,7 @@ from app.services.sessions import (
     renew_session,
 )
 
-router = APIRouter(
-    prefix=AUTH_PATH,
-    tags=["Autenticación"],
-    responses={
-        401: {"model": ErrorResponse},
-        403: {"model": ErrorResponse},
-        422: {"model": InvalidDataResponse},
-        503: {"model": ErrorResponse},
-    },
-)
+router = APIRouter(prefix=AUTH_PATH, tags=["Autenticación"], responses=COMMON_ERRORS)
 
 # Margen amplio sobre la política (128): solo evita procesar textos enormes.
 Password = Annotated[SecretStr, Field(max_length=1024)]
@@ -83,6 +81,18 @@ class PasswordRequest(BaseModel):
     contrasena_nueva: Password
 
 
+class RecoveryRequest(BaseModel):
+    token: SecretStr = Field(max_length=200, description="El del enlace")
+    contrasena_nueva: Password
+
+
+class UsernameRequest(BaseModel):
+    contrasena_actual: Password
+    nombre_usuario: (
+        Annotated[str, clean(Usuario, "nombre_usuario", required=True)] | None
+    ) = Field(description="null lo quita; solo puede hacerlo un técnico")
+
+
 class TokensResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
@@ -108,23 +118,6 @@ class UserResponse(BaseModel):
     correo: str | None
     nombre_usuario: str | None
     debe_cambiar_contrasena: bool
-
-
-# Hilos propios para las operaciones con contraseñas. Con los comunes, muchas en espera
-# dejarían sin atender las demás peticiones. Cuántos hashes se calculan a la vez se
-# limita aparte, en core/passwords.py.
-PASSWORD_THREADS = 40
-_password_threads: RunVar[anyio.CapacityLimiter] = RunVar("_password_threads")
-
-
-async def _run_hashing[T](operation: Callable[[], T]) -> T:
-    """Ejecuta en uno de esos hilos una operación que calcula hashes."""
-    try:
-        threads = _password_threads.get()
-    except LookupError:
-        threads = anyio.CapacityLimiter(PASSWORD_THREADS)
-        _password_threads.set(threads)
-    return await anyio.to_thread.run_sync(operation, limiter=threads)
 
 
 def _deliver(
@@ -155,7 +148,7 @@ async def login(
     channel.require(data.tipo_dispositivo)
     device = data.dispositivo_info or request.headers.get("user-agent")
     try:
-        result = await _run_hashing(
+        result = await run_hashing(
             lambda: log_in(
                 session,
                 key,
@@ -251,5 +244,44 @@ async def password(
         # sesiones.
         session.commit()
 
-    await _run_hashing(change)
+    await run_hashing(change)
     clear_refresh_cookie(response, current)
+
+
+@router.post(
+    "/recovery", status_code=204, responses={400: {"model": ErrorResponse}}
+)
+async def recovery(data: RecoveryRequest, session: DatabaseSession) -> None:
+    """Fija una contraseña nueva con un enlace de recuperación. No requiere sesión.
+
+    Cierra todas las sesiones de la cuenta. No levanta un bloqueo por intentos.
+    """
+
+    def recover() -> None:
+        recover_password(session, data.token, data.contrasena_nueva)
+        session.commit()
+
+    await run_hashing(recover)
+
+
+@router.post(
+    "/username",
+    status_code=204,
+    responses=CONFLICT | {400: {"model": ErrorResponse}},
+)
+async def username(
+    data: UsernameRequest, current: CurrentUser, session: DatabaseSession
+) -> None:
+    """Cambia el nombre de usuario propio. Solo para técnicos y trabajadores."""
+
+    def change() -> None:
+        change_username(
+            session,
+            current.access.usuario_id,
+            actual=data.contrasena_actual,
+            nombre_usuario=data.nombre_usuario,
+            current=current,
+        )
+        session.commit()
+
+    await run_hashing(change)

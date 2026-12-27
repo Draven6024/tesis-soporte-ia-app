@@ -4,10 +4,11 @@ Hay una por dispositivo y son independientes: cerrar una no afecta a las demás.
 sesión se consulta en PostgreSQL en cada petición, así que cerrarla tiene efecto
 inmediato aunque su token de acceso todavía no haya vencido.
 
-validate_session(), renew_session() y log_out() confirman los cambios ellas mismas,
-también cuando rechazan. Si dependiera de quien llama, un olvido desharía el cierre de una
-sesión comprometida. Deben llamarse sin otros cambios pendientes. Las demás no confirman,
-como el resto de los servicios.
+validate_session(), renew_session(), log_out(), close_own_session() y
+close_other_sessions() confirman los cambios ellas mismas, también cuando rechazan. Si
+dependiera de quien llama, un olvido desharía el cierre de una sesión comprometida. Deben
+llamarse sin otros cambios pendientes. Las demás no confirman, como el resto de los
+servicios.
 
 Orden de los bloqueos: primero el usuario y después la sesión.
 """
@@ -20,7 +21,7 @@ from ipaddress import ip_address
 from uuid import UUID, uuid4
 
 from pydantic import SecretStr
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.tokens import (
@@ -69,6 +70,20 @@ class InvalidSession(Exception):
 
     def __init__(self):
         super().__init__("La sesión no es válida. Inicia sesión de nuevo.")
+
+
+class SessionNotFound(Exception):
+    """La persona no tiene abierta esa sesión. No revela si es de otra."""
+
+    def __init__(self):
+        super().__init__("Esa sesión no existe o ya está cerrada.")
+
+
+class CloseCurrentSession(Exception):
+    """La sesión actual se cierra con log_out(), que además borra la cookie."""
+
+    def __init__(self):
+        super().__init__("Es tu sesión actual. Para cerrarla, usa «Cerrar sesión».")
 
 
 @dataclass(frozen=True)
@@ -266,8 +281,32 @@ def ensure_still_valid(
     for identificador in open_sessions:
         limit_wait()
         _locked(session, identificador)
+    ensure_current(session, current, limit_wait)
+
+
+def ensure_current(
+    session: Session,
+    current: CurrentSession,
+    limit_wait: Callable[[], None],
+    *,
+    closed_here: bool = False,
+) -> None:
+    """Comprueba otra vez la sesión y la reserva; si ya no es válida, InvalidSession.
+
+    Es lo último antes de confirmar, con todos los cambios ya enviados a PostgreSQL: así,
+    ni cerrarla ni su vencimiento pueden adelantarse al cambio, aunque enviarlos haya
+    hecho esperar. El usuario debe estar reservado antes.
+
+    closed_here indica que esta misma operación, que ya la tenía reservada, acaba de
+    cerrarla. En ese caso solo se comprueba que no haya vencido.
+    """
     limit_wait()
-    row = _open_row(session, current.token)
+    if closed_here:
+        row = _locked(session, current.sesion)
+        if current.token.has_expired():
+            raise InvalidSession
+    else:
+        row = _open_row(session, current.token)
     if _has_expired(row, current_time(session)):
         raise InvalidSession
 
@@ -376,6 +415,87 @@ def log_out(session: Session, current: CurrentSession) -> None:
         session.commit()
 
 
+def list_open_sessions(
+    session: Session, current: CurrentSession, *, limit: int, offset: int
+) -> tuple[list[SesionUsuario], int]:
+    """Sesiones abiertas de la persona, y cuántas son en total. Primero, la actual.
+
+    Las vencidas no se incluyen, aunque todavía no conste su cierre.
+    """
+    now = current_time(session)
+    query = select(SesionUsuario).where(
+        SesionUsuario.usuario_id == current.token.usuario_id,
+        SesionUsuario.fecha_revocacion.is_(None),
+        # Lo contrario de _has_expired().
+        SesionUsuario.fecha_expiracion > now,
+        or_(
+            SesionUsuario.mantener_sesion,
+            SesionUsuario.fecha_ultima_actividad > now - INACTIVITY_LIMIT,
+        ),
+    )
+    total = session.scalar(select(func.count()).select_from(query.subquery()))
+    rows = session.scalars(
+        query.order_by(
+            (SesionUsuario.identificador == current.sesion).desc(),
+            SesionUsuario.fecha_ultima_actividad.desc(),
+            SesionUsuario.id.desc(),
+        )
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return list(rows), total
+
+
+def close_own_session(
+    session: Session, current: CurrentSession, identificador: UUID
+) -> None:
+    """Cierra la sesión de otro dispositivo de la persona y confirma el cambio."""
+    if identificador == current.sesion:
+        raise CloseCurrentSession
+    closed = _close_from(
+        session, current, SesionUsuario.identificador == identificador
+    )
+    if not closed:
+        raise SessionNotFound
+
+
+def close_other_sessions(session: Session, current: CurrentSession) -> None:
+    """Cierra todas las sesiones de la persona menos la actual y confirma el cambio."""
+    _close_from(session, current, SesionUsuario.identificador != current.sesion)
+
+
+def _close_from(session: Session, current: CurrentSession, condition) -> int:
+    """Cierra desde la sesión actual otras de la persona, y dice cuántas eran."""
+    usuario_id = current.token.usuario_id
+    # El turno es de la persona: con el de la sesión, alguien podría ocupar el de otra.
+    with reserved(session, usuario_id, SESSION_WAIT) as limit_wait:
+        try:
+            # Espera a los inicios de sesión en curso: si no, quedaría abierta la sesión
+            # que se estuviera abriendo a la vez.
+            _lock_user(session, usuario_id)
+            ensure_still_valid(session, current, limit_wait)
+            limit_wait()
+            closed = _close(
+                session,
+                MotivoRevocacion.LOGOUT,
+                SesionUsuario.usuario_id == usuario_id,
+                condition,
+            )
+            ensure_current(session, current, limit_wait)
+        except InvalidSession:
+            session.rollback()
+            raise
+        session.commit()
+    return closed
+
+
+def _lock_user(session: Session, usuario_id: int) -> None:
+    """Impide abrir sesiones a la persona hasta que termine la transacción."""
+    session.execute(
+        select(Usuario.id).where(Usuario.id == usuario_id).with_for_update(key_share=True)
+    )
+
+
 def close_session(
     session: Session, usuario_id: int, identificador: UUID, motivo: MotivoRevocacion
 ) -> bool:
@@ -396,7 +516,49 @@ def close_all_sessions(
     """Cierra todas las sesiones de un usuario y devuelve cuántas estaban abiertas."""
     # Espera a los inicios de sesión en curso e impide otros hasta terminar. Sin esto,
     # una sesión que se estuviera abriendo a la vez seguiría activa.
-    session.execute(
-        select(Usuario.id).where(Usuario.id == usuario_id).with_for_update(key_share=True)
-    )
+    _lock_user(session, usuario_id)
     return _close(session, motivo, SesionUsuario.usuario_id == usuario_id)
+
+
+def close_sessions_of(
+    session: Session,
+    usuario_ids: list[int],
+    motivo: MotivoRevocacion,
+    limit_wait: Callable[[], None],
+) -> int:
+    """Como close_all_sessions(), para varias personas y dentro de un plazo."""
+    lock_sessions_of(session, usuario_ids, limit_wait)
+    return _close(session, motivo, SesionUsuario.usuario_id.in_(usuario_ids))
+
+
+def lock_sessions_of(
+    session: Session, usuario_ids: list[int], limit_wait: Callable[[], None]
+) -> None:
+    """Reserva a esas personas y sus sesiones abiertas: cerrarlas ya no hará esperar."""
+    _lock_all(session, Usuario.id, Usuario.id.in_(usuario_ids), limit_wait)
+    # Con las personas reservadas, ya no se pueden abrir más sesiones.
+    still_open = and_(
+        SesionUsuario.usuario_id.in_(usuario_ids),
+        SesionUsuario.fecha_revocacion.is_(None),
+    )
+    _lock_all(session, SesionUsuario.id, still_open, limit_wait)
+
+
+def _lock_all(
+    session: Session, id_column, condition, limit_wait: Callable[[], None]
+) -> None:
+    """Reserva todas esas filas sin superar el plazo.
+
+    PostgreSQL aplica el límite a cada fila, no al total. Por eso se reservan primero, de
+    una vez, las que están libres, y después se espera a las demás de una en una.
+    """
+    query = select(id_column).where(condition).order_by(id_column)
+    free = set(session.scalars(query.with_for_update(key_share=True, skip_locked=True)))
+    for id in session.scalars(query).all():
+        if id not in free:
+            limit_wait()
+            session.execute(
+                select(id_column)
+                .where(id_column == id)
+                .with_for_update(key_share=True)
+            )

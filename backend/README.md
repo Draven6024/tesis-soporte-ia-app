@@ -1,6 +1,6 @@
 # Backend
 
-API del sistema de soporte técnico, desarrollada con Python y FastAPI. Por ahora incluye la estructura base, la configuración, el endpoint `/health`, la conexión a PostgreSQL, los modelos de organizaciones, usuarios, sesiones, permisos y auditoría con sus migraciones, el tratamiento seguro de contraseñas, la comprobación y el cambio de permisos por rol, la autenticación (inicio de sesión, sesiones y cambio de contraseña) y el script que crea la primera proveedora.
+API del sistema de soporte técnico, desarrollada con Python y FastAPI. Por ahora incluye la estructura base, la configuración, el endpoint `/health`, la conexión a PostgreSQL, los modelos de organizaciones, usuarios, sesiones, permisos y auditoría con sus migraciones, el tratamiento seguro de contraseñas, la comprobación y el cambio de permisos por rol, la autenticación (inicio de sesión, sesiones, y cambio y recuperación de la contraseña), la gestión de clientes, RUC, direcciones y cuentas, y los scripts que crean la primera proveedora y recuperan el acceso de su administrador.
 
 ## Requisitos
 
@@ -142,7 +142,7 @@ Las comillas simples admiten símbolos como `#`, `@` o `%`. Si la contraseña co
 | `DB_NAME` | Obligatoria | Base de datos |
 | `DB_USER` | Obligatoria | Usuario |
 | `DB_PASSWORD` | Obligatoria | Contraseña del usuario |
-| `JWT_SECRET` | Obligatoria para la API | Firma de los tokens; mínimo 32 caracteres. Alembic y el script de inicialización no la necesitan |
+| `JWT_SECRET` | Obligatoria para la API | Firma de los tokens; mínimo 32 caracteres. Alembic y los scripts no la necesitan |
 | `WEB_ORIGINS` | Vacía | Páginas web que pueden iniciar sesión, separadas por comas y sin barra final. Vacía, no funciona ninguna |
 
 - La API usa `.env`. Una variable de entorno del sistema tiene prioridad sobre ese archivo.
@@ -193,13 +193,58 @@ Hace falta una cuenta (apartado 6) y que `WEB_ORIGINS` incluya la dirección exa
 | `POST /auth/logout` | Cerrar la sesión actual |
 | `POST /auth/activity` | «Continuar conectado» |
 | `GET /auth/me` | Datos de quien ha iniciado sesión |
-| `POST /auth/password` | Cambiar la contraseña y cerrar todas las sesiones |
+| `POST /auth/password` | Cambiar la contraseña, cerrar todas las sesiones y revocar el enlace pendiente |
+| `POST /auth/username` | Cambiar el nombre de usuario propio (técnico y trabajador) |
+| `POST /auth/recovery` | Fijar una contraseña con un enlace; no requiere sesión |
+| `GET /auth/sessions` | Ver los dispositivos con la sesión abierta |
+| `POST /auth/sessions/{id}/close` | Cerrar la sesión de otro dispositivo |
+| `POST /auth/sessions/close-others` | Cerrar todas las sesiones menos la actual |
+| `GET /permissions` | Ver los permisos de cada rol (solo el administrador) |
+| `PATCH /permissions` | Habilitar o deshabilitar un permiso (solo el administrador) |
+| `GET /clients`, `GET /clients/{id}` | Consultar los clientes; el jefe, solo su empresa |
+| `POST /clients` | Registrar un cliente con su primer RUC y su dirección |
+| `PATCH /clients/{id}` | Cambiar nombre, correo o teléfono |
+| `GET`, `POST /clients/{id}/rucs` | Ver los RUC de un cliente o añadir uno con su dirección |
+| `PATCH /rucs/{id}` | Cambiar la razón social o corregir el número |
+| `GET`, `POST /rucs/{id}/addresses` | Ver las direcciones de un RUC o añadir una |
+| `PATCH /addresses/{id}` | Corregir el texto de una dirección |
+| `GET`, `POST /technicians` | Ver o registrar técnicos (solo el administrador) |
+| `GET`, `POST /clients/{id}/managers` | Ver o registrar jefes de un cliente |
+| `GET`, `POST /clients/{id}/workers` | Ver o registrar trabajadores; el jefe, solo los suyos |
+| `GET`, `PATCH /users/{id}` | Consultar una cuenta o cambiar nombres, apellidos y teléfono |
+| `POST /users/{id}/email-correction` | Corregir un correo mal escrito |
+| `GET`, `PUT /users/{id}/addresses` | Ver o sustituir las direcciones asignadas |
+| `POST /users/{id}/recovery-link` | Generar un enlace de recuperación (solo el administrador) |
+| `POST /users/{id}/recovery-link/revoke` | Revocar el enlace pendiente (solo el administrador) |
+| `POST /{grupo}/{id}/deactivate` y `/reactivate` | Desactivar o reactivar. `{grupo}` es `clients`, `rucs`, `addresses` o `users` |
 
 - **Web (`PC`):** debe enviar siempre `X-Soporte-Web: 1` al iniciar sesión y al renovar, e incluir las cookies. Solo funciona desde los orígenes de `WEB_ORIGINS`.
 - **Móvil (`MOVIL`):** recibe el token de renovación en el JSON y lo envía en `refresh_token`. Se rechaza si la petición procede de un navegador, así que no se puede probar desde Swagger.
 - Las aplicaciones deben enviar una sola renovación a la vez: repetir un token ya usado cierra la sesión.
 
-Los errores incluyen un `codigo` fijo, como `CREDENCIALES_INVALIDAS`, `SESION_INVALIDA` o `CONTRASENA_TEMPORAL`, y nunca repiten los datos enviados.
+Las listas largas se piden por páginas, con `pagina` y `por_pagina` (20 por defecto y 100 como máximo). La respuesta contiene `elementos` y `total`. Las de clientes, RUC, direcciones y cuentas admiten `activo=true` o `activo=false`.
+
+En los cambios (`PATCH`), los campos que no se envían no cambian. Un cliente, un RUC o una dirección inactivos son de solo lectura, incluido lo que contienen, salvo para reactivarlos.
+
+Corregir un número de RUC exige `"confirma_correccion": true`. Quien lo envía declara que el anterior tenía un error y que el RUC sigue siendo de la misma entidad. La declaración queda en la auditoría, con los dos números; el sistema no puede comprobar que sea cierta. Corregir un correo exige `"confirma_identidad": true`, con la misma finalidad, y cierra todas las sesiones de esa persona.
+
+### Cuentas, desactivación y recuperación
+
+- **Registrar una cuenta** devuelve una contraseña temporal **una sola vez**. Si se pierde, el administrador genera un enlace de recuperación.
+- **Los datos de una cuenta inactiva** se pueden corregir si su organización está activa. La cuenta sigue inactiva y sus sesiones, cerradas.
+- **Desactivar un cliente o una cuenta** cierra las sesiones afectadas y revoca sus enlaces. Reactivar no las recupera.
+- **Una desactivación puede rechazarse** con `409`:
+
+| `codigo` | Motivo |
+|---|---|
+| `USUARIOS_AFECTADOS` | Es la dirección principal de usuarios activos. La respuesta los enumera: cámbiales antes la dirección |
+| `ULTIMA_DIRECCION` | Es la última dirección activa del RUC |
+| `ULTIMO_RUC_SIN_CONFIRMAR` | Es el último RUC activo del cliente. Se admite con `"confirma_ultimo_ruc": true` |
+
+- **Un enlace de recuperación** sirve una vez y durante 24 horas. La respuesta contiene su `token`, que no se puede volver a consultar. Quien lo tenga puede fijar la contraseña: entrégalo únicamente a su dueño, después de verificar su identidad.
+- Un enlace nuevo revoca el anterior, y cambiar la contraseña revoca el pendiente. Cada cuenta admite 3 cada 15 minutos. Usarlo cierra todas las sesiones, pero no levanta un bloqueo por intentos fallidos.
+
+Los errores incluyen un `codigo` fijo, como `CREDENCIALES_INVALIDAS`, `SESION_INVALIDA` o `CONTRASENA_TEMPORAL`, y nunca repiten los datos enviados. Con `DATOS_INVALIDOS`, `errores` indica cada campo y, si es un texto, qué regla no cumple. Un registro de otra empresa y uno inexistente reciben la misma respuesta: `SIN_AUTORIZACION`.
 
 Si `/docs` responde `404`, comprueba que exista `.env` y que `DOCS_ENABLED` sea `true`; después, reinicia la API.
 
@@ -233,7 +278,7 @@ La migración `6986b7ea07e2` retira al usuario de la aplicación los permisos pa
 
 ### Permisos por rol
 
-`app/services/permissions.py` contiene la lista de permisos y las tres operaciones: crear los de una proveedora nueva, comprobar uno y cambiarlo.
+`app/services/permissions.py` contiene la lista de permisos y las operaciones: crear los de una proveedora nueva, consultarlos, comprobar uno y cambiarlo.
 
 - Se leen de PostgreSQL en cada operación, así que un cambio afecta a la siguiente.
 - Cada cambio se anota en `registro_actividad` dentro de la misma transacción.
@@ -248,7 +293,7 @@ Una proveedora no puede tener dos clientes cuyo nombre solo se diferencie en las
 La comparación está pensada para nombres en español. No garantiza la equivalencia completa en todos los alfabetos ni entre todas las representaciones Unicode:
 
 - Algunas letras no se emparejan con su mayúscula. Por ejemplo, «ΟΣ» y «ος», en griego, se admiten como nombres distintos.
-- Un mismo carácter puede guardarse de varias formas. «Ñ» puede ser un solo carácter o una «N» seguida de una tilde: se ven igual, pero cuentan como nombres distintos.
+- Un mismo carácter puede escribirse de varias formas. «Ñ» puede ser un solo carácter o una «N» seguida de una tilde: se ven igual, pero PostgreSQL las distingue. La aplicación las unifica antes de guardar; quien escriba directamente en la base podría crear duplicados.
 
 **Todavía no se ha comprobado en Cloud SQL.** Antes de desplegar, ejecuta allí esta consulta en la base que se vaya a usar. Debe devolver `UTF8` y `bodega ñandú`; si da un error, la migración no podrá aplicarse:
 
@@ -292,6 +337,20 @@ Tras un resultado incierto, vuelve a ejecutar el script cuando la base funcione.
 - **Que vuelva a pedir los datos no demuestra nada:** el primer intento todavía podría guardarse.
 
 Si el guardado se queda esperando sin responder, pulsa `Ctrl + C`: el script dejará de esperar, en unos 10 segundos como máximo, y hará la comprobación.
+
+### Si el administrador olvida su contraseña
+
+Nadie dentro del sistema puede generarle un enlace. Lo hace este script, en la base indicada en la configuración:
+
+```
+python -m scripts.enlace_administrador
+```
+
+1. Muestra la base a la que está conectado y pide escribir su nombre.
+2. Pide el correo del administrador y confirmar que se verificó su identidad.
+3. Muestra el token **una sola vez**. El administrador lo usa en **POST /auth/recovery** con su contraseña nueva.
+
+Tiene los mismos límites que los demás enlaces y las mismas precauciones que el script anterior: sin argumentos, solo en una terminal y sin grabarla. Si falla o se interrumpe al guardar, no muestra ningún token: vuelve a ejecutarlo. El enlace pudo llegar a crearse y, en ese caso, cuenta para el límite de 3 cada 15 minutos.
 
 ## 7. Ejecutar las pruebas
 
@@ -362,13 +421,22 @@ backend/
 │   ├── db/base.py         # Clase base de los modelos y nombres de las restricciones
 │   ├── db/session.py      # Motor y sesiones de SQLAlchemy, en UTC
 │   ├── models/            # Tablas: organizaciones, usuarios, acceso, permisos y auditoría
-│   ├── services/          # Operaciones: autenticación, sesiones, turnos, permisos, auditoría e inicialización
+│   ├── services/          # Operaciones: autenticación, recuperación, sesiones, organizaciones, cuentas, permisos, auditoría e inicialización
+│   ├── services/fields.py # Limpieza y validación de los textos
+│   ├── services/changes.py # Cambios con permiso, reserva y auditoría
+│   ├── services/reservations.py # Turnos para operaciones simultáneas
 │   ├── api/auth.py        # Endpoints de autenticación
+│   ├── api/sessions.py    # Endpoints de las sesiones propias
+│   ├── api/permissions.py # Endpoints de los permisos por rol
+│   ├── api/organizations.py # Endpoints de clientes, RUC y direcciones
+│   ├── api/users.py       # Endpoints de cuentas y direcciones asignadas
+│   ├── api/hashing.py     # Hilos propios para calcular contraseñas
+│   ├── api/pages.py       # Identificadores y listas por páginas
 │   ├── api/security.py    # Identificación, origen de la petición y cookie
 │   ├── api/errors.py      # Respuestas de error sin datos sensibles
 │   └── api/health.py      # Endpoint /health
 ├── migrations/            # Alembic; las migraciones están en versions/
-├── scripts/               # Tareas manuales: crear la primera proveedora
+├── scripts/               # Tareas manuales: crear la primera proveedora y recuperar a su administrador
 ├── tests/                 # Pruebas automatizadas
 ├── .env.example           # Plantilla para desarrollo
 ├── .env.test.example      # Plantilla para pruebas
