@@ -3,7 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
-from app.core.config import BACKEND_DIR, Settings
+from app.core.config import BACKEND_DIR, ApiSettings, Settings
 from db_settings import DatabaseTestSettings
 
 TEMPLATE = BACKEND_DIR / ".env.test.example"
@@ -13,6 +13,7 @@ def test_tests_do_not_load_the_personal_configuration():
     settings = Settings()
 
     assert Settings.model_config["env_file"] is None
+    assert ApiSettings.model_config["env_file"] is None
     assert settings.db_name == "ficticia_test"
 
 
@@ -81,6 +82,26 @@ def test_rejects_any_other_database_or_user(tmp_path, line, field, value):
         DatabaseTestSettings(_env_file=env_file, db_password="clave")
 
     assert [e["loc"] for e in error.value.errors()] == [(field,)]
+
+
+def test_ignores_a_jwt_secret_from_the_environment(monkeypatch):
+    monkeypatch.setenv("JWT_SECRET", "x" * 64)
+
+    settings = DatabaseTestSettings(_env_file=TEMPLATE, db_password="clave")
+
+    assert settings.jwt_secret is None
+
+
+def test_rejects_a_jwt_secret_in_the_test_file(tmp_path):
+    env_file = tmp_path / ".env.test"
+    text = TEMPLATE.read_text(encoding="utf-8")
+    env_file.write_text(f"{text}\nJWT_SECRET='{'x' * 64}'\n", encoding="utf-8")
+
+    with pytest.raises(ValidationError) as error:
+        DatabaseTestSettings(_env_file=env_file, db_password="clave")
+
+    assert [e["loc"] for e in error.value.errors()] == [("jwt_secret",)]
+    assert "x" * 64 not in str(error.value)
 
 
 def test_personal_env_test_file_is_valid(database_settings):

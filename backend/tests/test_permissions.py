@@ -1,11 +1,17 @@
 """Permisos por rol: quién puede hacer qué, quién puede cambiarlo y qué se anota."""
 
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pytest
-from integrity_tools import RUC_A, RUC_B, TOO_LONG, delete_all_rows, insert
+from integrity_tools import (
+    RUC_A,
+    RUC_B,
+    TOO_LONG,
+    create_provider,
+    insert,
+    wait_until_blocked,
+)
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -21,7 +27,6 @@ from app.services.permissions import (
     PermissionNotConfigurable,
     PermissionsNotInitialized,
     change_role_permission,
-    create_default_permissions,
     require_permission,
 )
 
@@ -58,51 +63,6 @@ ADMIN_PERMISSIONS = {
 # El permiso que cambian las pruebas a las que les da igual cuál.
 CHANGE = {"rol": TECNICO, "permiso": Permiso.RUC_CAMBIAR_ESTADO}
 ALL_CONFIGURABLE = [(rol, p) for rol, group in CONFIGURABLE.items() for p in group]
-
-
-def create_provider(session, label, ruc):
-    """Proveedora con dos clientes y un usuario de cada rol en el primero."""
-    connection = session.connection()
-    provider = insert(connection, "empresa_proveedora", ruc=ruc)
-    client, other_client = (
-        insert(
-            connection,
-            "cliente_empresarial",
-            empresa_proveedora_id=provider,
-            nombre=name,
-        )
-        for name in ("Bodega Sol", "Ferretería Luna")
-    )
-
-    def create_user(rol, number=1):
-        staff = rol in (ADMIN, TECNICO)
-        owner = (
-            {"empresa_proveedora_id": provider}
-            if staff
-            else {"cliente_empresarial_id": client}
-        )
-        email = f"{rol}.{number}@{label}.example"
-        return insert(connection, "usuario", rol=rol, correo=email, **owner)
-
-    users = {rol: create_user(rol) for rol in Rol}
-    second_admin = create_user(ADMIN, 2)
-    create_default_permissions(session, provider)
-    return users | {
-        "id": provider,
-        "client": client,
-        "other_client": other_client,
-        "second_admin": second_admin,
-    }
-
-
-@pytest.fixture
-def session(connection):
-    """Sesión cuyos cambios se deshacen, aunque la prueba los confirme."""
-    # Con una transacción ya abierta en la conexión, los commit() de la sesión solo
-    # confirman un punto intermedio.
-    connection.begin()
-    with Session(connection, join_transaction_mode="create_savepoint") as session:
-        yield session
 
 
 @pytest.fixture
@@ -436,17 +396,6 @@ def test_without_a_record_there_is_no_change(session, a, monkeypatch):
 # --- Con datos guardados: transacciones reales y operaciones simultáneas ---
 
 
-@pytest.fixture
-def saved(migrated_engine, database_lock):
-    try:
-        with Session(migrated_engine) as session, session.begin():
-            data = create_provider(session, "a", RUC_A)
-        yield data
-    finally:
-        if not database_lock.lost:
-            delete_all_rows(migrated_engine)
-
-
 def saved_state(engine):
     with Session(engine) as session:
         return state(session)
@@ -479,20 +428,6 @@ def test_a_change_applies_to_sessions_already_open(migrated_engine, saved):
         assert allowed(technician, saved, saved[TECNICO], CHANGE["permiso"])
         admin.commit()
         assert not allowed(technician, saved, saved[TECNICO], CHANGE["permiso"])
-
-
-def wait_until_blocked(engine, name):
-    """Espera a que la conexión con ese nombre se detenga en un bloqueo."""
-    query = text(
-        "SELECT count(*) FROM pg_stat_activity"
-        " WHERE wait_event_type = 'Lock' AND application_name = :name"
-    )
-    deadline = time.monotonic() + 8
-    with engine.connect() as monitor:
-        while not monitor.scalar(query, {"name": name}):
-            monitor.rollback()
-            assert time.monotonic() < deadline, f"{name} no llegó a esperar"
-            time.sleep(0.05)
 
 
 def run_while_waiting(engine, first, second):

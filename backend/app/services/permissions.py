@@ -4,6 +4,7 @@ Los permisos vigentes se leen de PostgreSQL en cada operación. No se guardan en
 memoria ni viajarán en el token de acceso: un cambio afecta a la operación siguiente.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -102,9 +103,27 @@ class Access:
     # Vacío para el personal de soporte, que alcanza a todos los clientes de su
     # proveedora.
     cliente_empresarial_id: int | None
+    # Con una contraseña temporal pendiente, la API solo permite cambiarla.
+    debe_cambiar_contrasena: bool
 
 
-def _active_user(session: Session, usuario_id: int, *, lock: bool = False) -> Access:
+# Proveedora de un usuario: la suya o, si es de un cliente, la de ese cliente.
+_PROVIDER_ID = func.coalesce(
+    Usuario.empresa_proveedora_id, ClienteEmpresarial.empresa_proveedora_id
+)
+
+
+def provider_of(session: Session, usuario_id: int) -> int:
+    """Proveedora de un usuario, aunque alguno de los dos esté inactivo."""
+    return session.scalars(
+        select(_PROVIDER_ID)
+        .select_from(Usuario)
+        .outerjoin(Usuario.cliente_empresarial)
+        .where(Usuario.id == usuario_id)
+    ).one()
+
+
+def active_user(session: Session, usuario_id: int, *, lock: bool = False) -> Access:
     """Datos actuales del usuario. Rechaza a los inexistentes y a los inactivos.
 
     También a los de un cliente o una proveedora inactivos, cuyo acceso está suspendido.
@@ -112,13 +131,15 @@ def _active_user(session: Session, usuario_id: int, *, lock: bool = False) -> Ac
     """
     # Se piden columnas y no el objeto Usuario: la sesión podría devolver uno que ya
     # tuviera en memoria, con datos anteriores.
-    provider_id = func.coalesce(
-        Usuario.empresa_proveedora_id, ClienteEmpresarial.empresa_proveedora_id
-    )
     query = (
-        select(Usuario.rol, provider_id, Usuario.cliente_empresarial_id)
+        select(
+            Usuario.rol,
+            _PROVIDER_ID,
+            Usuario.cliente_empresarial_id,
+            Usuario.debe_cambiar_contrasena,
+        )
         .outerjoin(Usuario.cliente_empresarial)
-        .join(EmpresaProveedora, EmpresaProveedora.id == provider_id)
+        .join(EmpresaProveedora, EmpresaProveedora.id == _PROVIDER_ID)
         .where(
             Usuario.id == usuario_id,
             Usuario.estado,
@@ -131,8 +152,8 @@ def _active_user(session: Session, usuario_id: int, *, lock: bool = False) -> Ac
     row = session.execute(query).one_or_none()
     if row is None:
         raise AccessDenied
-    rol, provider, client = row
-    return Access(usuario_id, Rol(rol), provider, client)
+    rol, provider, client, temporary = row
+    return Access(usuario_id, Rol(rol), provider, client, temporary)
 
 
 def _lock_active_provider(session: Session, provider_id: int) -> None:
@@ -147,6 +168,31 @@ def _lock_active_provider(session: Session, provider_id: int) -> None:
     )
     if session.scalar(query) is None:
         raise AccessDenied
+
+
+def lock_active_organizations(
+    session: Session, access: Access, limit_wait: Callable[[], None]
+) -> None:
+    """Impide suspender a la proveedora y al cliente hasta que termine la transacción.
+
+    Si alguno se está suspendiendo, espera y después rechaza la operación. Hay que
+    llamarla antes de reservar al usuario, y comprobarlo a él después. limit_wait es la
+    función de reserved().
+    """
+    limit_wait()
+    _lock_active_provider(session, access.empresa_proveedora_id)
+    if access.cliente_empresarial_id is not None:
+        limit_wait()
+        query = (
+            select(ClienteEmpresarial.id)
+            .where(
+                ClienteEmpresarial.id == access.cliente_empresarial_id,
+                ClienteEmpresarial.estado,
+            )
+            .with_for_update(read=True)
+        )
+        if session.scalar(query) is None:
+            raise AccessDenied
 
 
 def _is_granted(session: Session, access: Access, permiso: Permiso) -> bool:
@@ -197,7 +243,7 @@ def require_permission(
     if cliente_empresarial_id is None and permiso not in PROVIDER_WIDE:
         raise ValueError(f"{permiso} exige indicar el cliente.")
 
-    access = _active_user(session, usuario_id)
+    access = active_user(session, usuario_id)
     if not _is_granted(session, access, permiso):
         raise AccessDenied
     if cliente_empresarial_id is not None and not _can_reach_client(
@@ -240,10 +286,10 @@ def change_role_permission(
         # suspenda una proveedora o desactive a un usuario debe seguir el mismo orden,
         # bloqueando antes la fila de la proveedora. Con otro orden, dos operaciones
         # podrían quedarse esperando la una a la otra.
-        provider_id = _active_user(session, usuario_id).empresa_proveedora_id
+        provider_id = active_user(session, usuario_id).empresa_proveedora_id
         _lock_active_provider(session, provider_id)
         # Se lee otra vez: pudo cambiar mientras se esperaba.
-        admin = _active_user(session, usuario_id, lock=True)
+        admin = active_user(session, usuario_id, lock=True)
         if admin.empresa_proveedora_id != provider_id or not _is_granted(
             session, admin, Permiso.PERMISOS_GESTIONAR
         ):

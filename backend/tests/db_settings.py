@@ -18,6 +18,8 @@ class DatabaseTestSettings(Settings):
     # Segunda barrera: solo se aceptan la base y el usuario de pruebas.
     db_name: Literal["soporte_test"]
     db_user: Literal["soporte_test_app"]
+    # Las pruebas nunca firman con una clave real: se rechaza si aparece en .env.test.
+    jwt_secret: None = None
 
     @classmethod
     def settings_customise_sources(

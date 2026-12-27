@@ -10,3 +10,5 @@ alembic==1.20.1
 psycopg[binary]==3.3.11
 # Hash de contraseñas con Argon2id.
 argon2-cffi==25.1.0
+# Tokens de sesión (JWT).
+PyJWT==2.15.1

@@ -1,6 +1,6 @@
 # Backend
 
-API del sistema de soporte técnico, desarrollada con Python y FastAPI. Por ahora incluye la estructura base, la configuración, el endpoint `/health`, la conexión a PostgreSQL, los modelos de organizaciones, usuarios, sesiones, permisos y auditoría con sus migraciones, el tratamiento seguro de contraseñas, la comprobación y el cambio de permisos por rol, y el script que crea la primera proveedora. Todavía no hay inicio de sesión ni endpoints que usen esos datos.
+API del sistema de soporte técnico, desarrollada con Python y FastAPI. Por ahora incluye la estructura base, la configuración, el endpoint `/health`, la conexión a PostgreSQL, los modelos de organizaciones, usuarios, sesiones, permisos y auditoría con sus migraciones, el tratamiento seguro de contraseñas, la comprobación y el cambio de permisos por rol, la autenticación (inicio de sesión, sesiones y cambio de contraseña) y el script que crea la primera proveedora.
 
 ## Requisitos
 
@@ -49,7 +49,7 @@ Hay que activar el entorno cada vez que se abre una terminal nueva. Para salir d
 
 | Archivo | Contenido |
 |---|---|
-| `requirements.txt` | Lo necesario para ejecutar la API: FastAPI, Uvicorn, pydantic-settings, SQLAlchemy, Alembic, psycopg y argon2-cffi |
+| `requirements.txt` | Lo necesario para ejecutar la API: FastAPI, Uvicorn, pydantic-settings, SQLAlchemy, Alembic, psycopg, argon2-cffi y PyJWT |
 | `requirements-dev.txt` | Lo anterior más las herramientas de prueba: pytest y HTTPX |
 
 ## 2. Preparar PostgreSQL
@@ -121,6 +121,16 @@ DB_PASSWORD='tu-contraseña'
 
 > **No escribas contraseñas en los archivos terminados en `.example`**: esos sí se suben a Git.
 
+En `.env` falta además `JWT_SECRET`, la clave con la que la API firma los tokens de sesión. Genera una y pégala entre comillas simples:
+
+```
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+- Quien la conozca puede hacerse pasar por cualquier usuario con una sesión abierta. No la compartas, no la pegues en un chat y usa una distinta en cada entorno.
+- Si la cambias, todas las sesiones dejan de ser válidas y habrá que volver a iniciar sesión.
+- No la escribas en `.env.test`: las pruebas usan una ficticia y rechazan ese archivo si contiene una.
+
 Las comillas simples admiten símbolos como `#`, `@` o `%`. Si la contraseña contiene `'` o `\`, escribe delante una `\`. Evita la combinación `${`.
 
 | Variable | Valor por defecto | Función |
@@ -132,16 +142,18 @@ Las comillas simples admiten símbolos como `#`, `@` o `%`. Si la contraseña co
 | `DB_NAME` | Obligatoria | Base de datos |
 | `DB_USER` | Obligatoria | Usuario |
 | `DB_PASSWORD` | Obligatoria | Contraseña del usuario |
+| `JWT_SECRET` | Obligatoria para la API | Firma de los tokens; mínimo 32 caracteres. Alembic y el script de inicialización no la necesitan |
+| `WEB_ORIGINS` | Vacía | Páginas web que pueden iniciar sesión, separadas por comas y sin barra final. Vacía, no funciona ninguna |
 
 - La API usa `.env`. Una variable de entorno del sistema tiene prioridad sobre ese archivo.
 - Las pruebas usan solo `.env.test` e ignoran las variables del sistema.
 - Un valor inválido, una variable obligatoria ausente o un nombre desconocido dentro de `.env` impiden que la API arranque.
 - `.env` y `.env.test` no se suben a Git.
 
-Comprueba la configuración. La contraseña debe aparecer como `**********`:
+Comprueba la configuración. La contraseña y la clave deben aparecer como `**********`:
 
 ```
-python -c "from app.core.config import Settings; print(Settings())"
+python -c "from app.core.config import ApiSettings; print(ApiSettings())"
 ```
 
 ## 4. Ejecutar
@@ -165,6 +177,29 @@ Si el puerto 8000 está ocupado, añade `--port 8001` al comando y usa ese núme
 1. Abre `/docs` y despliega **GET /health**.
 2. Pulsa **Try it out** y después **Execute**.
 3. La respuesta debe tener el código `200` y el contenido `{"status":"ok"}`.
+
+### Probar el inicio de sesión
+
+Hace falta una cuenta (apartado 6) y que `WEB_ORIGINS` incluya la dirección exacta de Swagger, como en `.env.example`. `localhost` y `127.0.0.1` cuentan como direcciones distintas. Usa `localhost`: la cookie es `Secure` y los navegadores la admiten ahí sin HTTPS.
+
+1. En **POST /auth/login**, escribe `1` en `X-Soporte-Web` y `PC` en `tipo_dispositivo`.
+2. Copia el `access_token` de la respuesta, pulsa **Authorize** y pégalo. El token de renovación no aparece: está en una cookie que JavaScript no puede leer.
+3. Prueba **GET /auth/me**. Con una contraseña temporal, cámbiala en **POST /auth/password** y vuelve a iniciar sesión.
+
+| Endpoint | Función |
+|---|---|
+| `POST /auth/login` | Iniciar sesión con correo o nombre de usuario |
+| `POST /auth/refresh` | Renovar los tokens; no cuenta como actividad |
+| `POST /auth/logout` | Cerrar la sesión actual |
+| `POST /auth/activity` | «Continuar conectado» |
+| `GET /auth/me` | Datos de quien ha iniciado sesión |
+| `POST /auth/password` | Cambiar la contraseña y cerrar todas las sesiones |
+
+- **Web (`PC`):** debe enviar siempre `X-Soporte-Web: 1` al iniciar sesión y al renovar, e incluir las cookies. Solo funciona desde los orígenes de `WEB_ORIGINS`.
+- **Móvil (`MOVIL`):** recibe el token de renovación en el JSON y lo envía en `refresh_token`. Se rechaza si la petición procede de un navegador, así que no se puede probar desde Swagger.
+- Las aplicaciones deben enviar una sola renovación a la vez: repetir un token ya usado cierra la sesión.
+
+Los errores incluyen un `codigo` fijo, como `CREDENCIALES_INVALIDAS`, `SESION_INVALIDA` o `CONTRASENA_TEMPORAL`, y nunca repiten los datos enviados.
 
 Si `/docs` responde `404`, comprueba que exista `.env` y que `DOCS_ENABLED` sea `true`; después, reinicia la API.
 
@@ -234,7 +269,7 @@ python -m scripts.inicializar
 > **Antes de guardar datos reales, cambia las contraseñas locales de PostgreSQL que se hayan compartido,** por ejemplo en un chat, un correo o una captura de pantalla. También las que sean cortas o fáciles de adivinar. Hasta entonces, usa solo datos ficticios.
 
 1. Pide los datos. Todos son obligatorios, salvo los teléfonos.
-2. Muestra una contraseña temporal **una sola vez** y pide confirmar que la guardaste. El administrador deberá cambiarla en su primer inicio de sesión, que todavía no está disponible.
+2. Muestra una contraseña temporal **una sola vez** y pide confirmar que la guardaste. El administrador deberá cambiarla en su primer inicio de sesión.
 3. Crea todo junto. Si cancelas con `Ctrl + C` o algo falla antes de guardar, no se crea nada.
 
 - Si ya existe una proveedora, se detiene sin modificarla. Si encuentra datos incompletos, indica qué falta y no intenta repararlos.
@@ -299,8 +334,9 @@ La protección reduce el riesgo, pero no es absoluta:
 
 | Mensaje | Causa y solución |
 |---|---|
-| `Field required` | Falta una variable `DB_*` en `.env`. Compárala con `.env.example` y guarda el archivo |
+| `Field required` | Falta una variable `DB_*` o `JWT_SECRET` en `.env`. Compárala con `.env.example` y guarda el archivo |
 | `Value should have at least 1 item` en `db_password` | `DB_PASSWORD` está vacía |
+| `ORIGEN_NO_AUTORIZADO` al iniciar sesión | La dirección de la web no está en `WEB_ORIGINS`, falta `X-Soporte-Web: 1` o un navegador declaró `MOVIL` |
 | `Extra inputs are not permitted` | Hay un nombre mal escrito en `.env` |
 | `Falta backend/.env.test o su configuración no es válida` | Crea `.env.test` o corrige las variables que indica el mensaje. Debe apuntar a `soporte_test` con `soporte_test_app` |
 | `Otra ejecución de las pruebas está usando soporte_test` | Hay otras pruebas en marcha, quizá en otra terminal o en VS Code. Espera a que terminen o detenlas |
@@ -322,10 +358,14 @@ backend/
 │   ├── main.py            # Crea la aplicación FastAPI
 │   ├── core/config.py     # Lee y valida las variables de entorno
 │   ├── core/passwords.py  # Política, hash Argon2id y contraseñas temporales
+│   ├── core/tokens.py     # Tokens firmados de acceso y de renovación
 │   ├── db/base.py         # Clase base de los modelos y nombres de las restricciones
 │   ├── db/session.py      # Motor y sesiones de SQLAlchemy, en UTC
 │   ├── models/            # Tablas: organizaciones, usuarios, acceso, permisos y auditoría
-│   ├── services/          # Operaciones: permisos, auditoría e inicialización
+│   ├── services/          # Operaciones: autenticación, sesiones, turnos, permisos, auditoría e inicialización
+│   ├── api/auth.py        # Endpoints de autenticación
+│   ├── api/security.py    # Identificación, origen de la petición y cookie
+│   ├── api/errors.py      # Respuestas de error sin datos sensibles
 │   └── api/health.py      # Endpoint /health
 ├── migrations/            # Alembic; las migraciones están en versions/
 ├── scripts/               # Tareas manuales: crear la primera proveedora

@@ -4,9 +4,12 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import health
-from app.core.config import Settings
+from app.api import auth, health
+from app.api.errors import SafeResponses, add_error_handlers
+from app.api.security import WEB_HEADER
+from app.core.config import ApiSettings
 from app.db.session import create_database_engine
 
 
@@ -20,7 +23,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.engine.dispose()
 
 
-def create_app(settings: Settings) -> FastAPI:
+def create_app(settings: ApiSettings) -> FastAPI:
     """Construye la aplicación con la configuración recibida."""
     docs_enabled = settings.docs_enabled
 
@@ -34,10 +37,25 @@ def create_app(settings: Settings) -> FastAPI:
     )
     # Crear el motor no abre ninguna conexión.
     app.state.engine = create_database_engine(settings)
+    app.state.settings = settings
+
+    add_error_handlers(app)
+    # El último que se añade es el primero en recibir la petición: CORS envuelve también
+    # los errores, para que la web autorizada pueda leerlos.
+    app.add_middleware(SafeResponses)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.web_origins,
+        # Permite a esos orígenes, y solo a ellos, usar la cookie.
+        allow_credentials=True,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Authorization", "Content-Type", WEB_HEADER],
+    )
     app.include_router(health.router)
+    app.include_router(auth.router)
 
     return app
 
 
 # Objeto que carga Uvicorn con "app.main:app".
-app = create_app(Settings())
+app = create_app(ApiSettings())

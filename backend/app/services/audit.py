@@ -13,6 +13,7 @@ class Accion(StrEnum):
     """Acciones que se anotan. Cada módulo añadirá las suyas."""
 
     PERMISO_MODIFICADO = "PERMISO_MODIFICADO"
+    TOKEN_REUTILIZADO = "TOKEN_REUTILIZADO"
 
 
 def record_activity(

@@ -2,7 +2,10 @@
 
 import logging
 import secrets
+import threading
+import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from argon2 import PasswordHasher, Type, extract_parameters
@@ -200,3 +203,28 @@ def test_passwords_do_not_leak(caplog, capsys):
     for password in (invalid, temporary):
         assert password.get_secret_value() not in shown
         assert password.get_secret_value() not in password_hash
+
+
+def test_only_a_few_hashes_are_calculated_at_once(monkeypatch):
+    """Cada uno ocupa 64 MiB: sin límite, muchos a la vez agotarían la memoria."""
+    lock, running, highest = threading.Lock(), 0, 0
+
+    class SlowHasher:
+        def hash(self, *_):
+            nonlocal running, highest
+            with lock:
+                running += 1
+                highest = max(highest, running)
+            time.sleep(0.05)
+            with lock:
+                running -= 1
+
+        verify = hash
+
+    monkeypatch.setattr(passwords, "_hasher", SlowHasher())
+    with ThreadPoolExecutor(12) as executor:
+        for _ in range(12):
+            executor.submit(hash_password, VALID)
+            executor.submit(verify_password, VALID, passwords.ARGON2ID_PREFIX)
+
+    assert highest == passwords.MAX_SIMULTANEOUS_HASHES == 4

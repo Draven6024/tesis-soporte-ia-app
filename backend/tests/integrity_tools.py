@@ -4,14 +4,23 @@ Los datos se insertan con SQL directo: así, si algo se rechaza, lo rechaza la b
 no Python. Todos los datos son ficticios.
 """
 
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pytest
-from sqlalchemy import text
+from pydantic import SecretStr
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
 
 import app.models  # noqa: F401  Registra las tablas en Base.metadata.
+from app.core.passwords import hash_password
 from app.db.base import Base
+from app.models import Rol
+from app.services.authentication import InvalidCredentials, WrongCurrentPassword
+from app.services.permissions import AccessDenied, create_default_permissions
+from app.services.sessions import InvalidSession
 
 # Códigos de error de PostgreSQL (SQLSTATE).
 NOT_NULL = "23502"
@@ -27,9 +36,25 @@ RUC_A = "20000000001"
 RUC_B = "20000000002"
 RUC_X = "20999999999"
 
+# Rechazos que una operación puede dar al coincidir con otra.
+EXPECTED_REJECTIONS = (
+    AccessDenied,
+    InvalidCredentials,
+    InvalidSession,
+    WrongCurrentPassword,
+)
+
 # Hash con forma de Argon2id, pero inventado: calcular uno real tarda más.
 FAKE_HASH = "$argon2id$v=19$m=65536,t=3,p=4$c2FsZmljdGljaWE$aGFzaGZpY3RpY2lv"
 TOKEN_HASH = "ab" * 32
+
+CURRENT = SecretStr("Ficticia-Actual-1")
+NEW = SecretStr("Ficticia-Nueva-2")
+WRONG = SecretStr("Ficticia-Falsa-3")
+# Calcular un hash tarda: todos los usuarios de estas pruebas comparten el mismo.
+CURRENT_HASH = hash_password(CURRENT)
+
+USERNAMES = {Rol.TECNICO: "tecnico.sol", Rol.TRABAJADOR: "TRAB-X8K92"}
 
 # Valores válidos de cada tabla, sin sus claves foráneas.
 VALID = {
@@ -120,3 +145,138 @@ def delete_all_rows(engine):
             connection.execute(
                 text(f"REVOKE {privilege} ON registro_actividad FROM CURRENT_USER")
             )
+
+
+def create_provider(session, label, ruc):
+    """Proveedora con dos clientes y un usuario de cada rol en el primero."""
+    connection = session.connection()
+    provider = insert(connection, "empresa_proveedora", ruc=ruc)
+    client, other_client = (
+        insert(
+            connection,
+            "cliente_empresarial",
+            empresa_proveedora_id=provider,
+            nombre=name,
+        )
+        for name in ("Bodega Sol", "Ferretería Luna")
+    )
+
+    def create_user(rol, number=1):
+        staff = rol in (Rol.ADMINISTRADOR_SOPORTE, Rol.TECNICO)
+        owner = (
+            {"empresa_proveedora_id": provider}
+            if staff
+            else {"cliente_empresarial_id": client}
+        )
+        email = f"{rol}.{number}@{label}.example"
+        return insert(connection, "usuario", rol=rol, correo=email, **owner)
+
+    users = {rol: create_user(rol) for rol in Rol}
+    second_admin = create_user(Rol.ADMINISTRADOR_SOPORTE, 2)
+    create_default_permissions(session, provider)
+    return users | {
+        "id": provider,
+        "client": client,
+        "other_client": other_client,
+        "second_admin": second_admin,
+    }
+
+
+def set_passwords(session, users):
+    """Da a los usuarios una contraseña real, con su registro en el historial."""
+    connection = session.connection()
+    for rol in Rol:
+        connection.execute(
+            text(
+                "UPDATE usuario SET contrasena_hash = :hash, nombre_usuario = :name"
+                " WHERE id = :id"
+            ),
+            {"hash": CURRENT_HASH, "name": USERNAMES.get(rol), "id": users[rol]},
+        )
+        insert(
+            connection,
+            "historial_contrasena",
+            usuario_id=users[rol],
+            contrasena_hash=CURRENT_HASH,
+        )
+    return users
+
+
+def email(rol):
+    return f"{rol}.1@a.example"
+
+
+# Sin las consultas, que podrían contener datos.
+_STATES = text(
+    "SELECT application_name, state, wait_event_type, wait_event"
+    " FROM pg_stat_activity WHERE datname = current_database()"
+)
+
+
+def wait_until_blocked(engine, name, operation=None):
+    """Espera a que la conexión con ese nombre se detenga en un bloqueo.
+
+    Si operation, el Future que la ejecuta, termina antes, muestra cómo terminó.
+    """
+    query = text(
+        "SELECT count(*) FROM pg_stat_activity"
+        " WHERE wait_event_type = 'Lock' AND application_name = :name"
+    )
+    deadline = time.monotonic() + 30
+    with engine.connect() as monitor:
+        while not monitor.scalar(query, {"name": name}):
+            monitor.rollback()
+            if operation is not None and operation.done():
+                raise AssertionError(f"{name} no esperó: {operation.result()!r}")
+            if time.monotonic() >= deadline:
+                states = monitor.execute(_STATES).all()
+                raise AssertionError(f"{name} no llegó a esperar: {states}")
+            time.sleep(0.05)
+
+
+def attempt(engine, name, action):
+    """Ejecuta una operación en su propia conexión. Devuelve su resultado o su error.
+
+    Usa un motor propio: el nombre debe conservarse aunque la operación devuelva la
+    conexión y pida otra.
+    """
+    own_engine = create_engine(engine.url, hide_parameters=True)
+
+    @event.listens_for(own_engine, "connect")
+    def identify(connection, _):
+        connection.execute("SET lock_timeout = '60s'")
+        connection.execute(f"SET application_name = '{name}'")
+        connection.commit()
+
+    try:
+        return _attempt(own_engine, action)
+    finally:
+        own_engine.dispose()
+
+
+def _attempt(engine, action):
+    with Session(engine) as session:
+        try:
+            result = action(session)
+        except EXPECTED_REJECTIONS as error:
+            # Lo que haría un endpoint que olvidara confirmar.
+            session.rollback()
+            return error
+        session.commit()
+        return result
+
+
+def at_the_same_time(engine, first, *others, meanwhile=lambda: None):
+    """Hace que las demás operaciones esperen a la primera, y después la confirma.
+
+    meanwhile se ejecuta cuando todas están esperando.
+    """
+    with ThreadPoolExecutor(len(others)) as executor, Session(engine) as session:
+        first(session)
+        futures = []
+        for number, action in enumerate(others):
+            futures.append(executor.submit(attempt, engine, f"op{number}", action))
+            wait_until_blocked(engine, f"op{number}", futures[-1])
+        meanwhile()
+        session.commit()
+        return [future.result(timeout=60) for future in futures]

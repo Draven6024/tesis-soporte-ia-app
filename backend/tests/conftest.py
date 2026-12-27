@@ -1,16 +1,19 @@
 """Preparación común de las pruebas."""
 
 import os
-from contextlib import ExitStack
+import secrets
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 import httpx
 import psycopg
 import pytest
 from sqlalchemy import Engine, event, text
+from sqlalchemy.orm import Session
 
-from app.core.config import Settings
+from app.core.config import ApiSettings, Settings
 from app.db.session import create_database_engine
+from app.services import authentication, reservations, sessions
 from db_lock import DatabaseInUse, DatabaseLock, LockLost, exclusive_test_database
 from db_settings import DatabaseTestSettings
 from pydantic import ValidationError
@@ -23,6 +26,8 @@ FAKE_DATABASE_ENV = {
     "DB_USER": "usuario_ficticio",
     "DB_PASSWORD": "clave-ficticia",
 }
+# Clave de firma distinta en cada ejecución: no sirve fuera de las pruebas.
+FAKE_ENV = FAKE_DATABASE_ENV | {"JWT_SECRET": secrets.token_urlsafe(48)}
 
 # Los valores ficticios se admiten para probar conexiones que deben fallar.
 ALLOWED_DATABASES = {"soporte_test", FAKE_DATABASE_ENV["DB_NAME"]}
@@ -31,7 +36,8 @@ ALLOWED_USERS = {"soporte_test_app", FAKE_DATABASE_ENV["DB_USER"]}
 
 def _isolate_settings():
     """Aísla las pruebas del .env personal y de las variables del equipo."""
-    Settings.model_config["env_file"] = None
+    for settings_class in (Settings, ApiSettings):
+        settings_class.model_config["env_file"] = None
 
     # Se comparan sin distinguir mayúsculas, igual que hace pydantic-settings.
     for name in list(os.environ):
@@ -39,7 +45,7 @@ def _isolate_settings():
         if name.lower() in Settings.model_fields or name.upper().startswith("PG"):
             del os.environ[name]
 
-    os.environ.update(FAKE_DATABASE_ENV)
+    os.environ.update(FAKE_ENV)
 
 
 # Se ejecuta aquí, y no en una fixture, porque pytest carga este archivo antes
@@ -202,7 +208,7 @@ def make_client():
     from app.main import create_app
 
     def _make_client(**settings_values):
-        app = create_app(Settings(**settings_values))
+        app = create_app(ApiSettings(**settings_values))
         return httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://test",
@@ -271,3 +277,48 @@ def connection(migrated_engine):
     with migrated_engine.connect() as connection:
         yield connection
         connection.rollback()
+
+
+@pytest.fixture
+def session(connection):
+    """Sesión cuyos cambios se deshacen, aunque la prueba los confirme."""
+    # Con una transacción ya abierta en la conexión, los commit() de la sesión solo
+    # confirman un punto intermedio.
+    connection.begin()
+    with Session(connection, join_transaction_mode="create_savepoint") as session:
+        yield session
+
+
+@pytest.fixture
+def saved(migrated_engine, database_lock):
+    """Proveedora guardada de verdad, para las pruebas con varias conexiones."""
+    from integrity_tools import RUC_A, create_provider, delete_all_rows
+
+    try:
+        with Session(migrated_engine) as session, session.begin():
+            data = create_provider(session, "a", RUC_A)
+        yield data
+    finally:
+        if not database_lock.lost:
+            delete_all_rows(migrated_engine)
+
+
+@pytest.fixture
+def people(migrated_engine, saved):
+    """Como saved, con una contraseña real para cada usuario."""
+    from integrity_tools import set_passwords
+
+    with Session(migrated_engine) as session, session.begin():
+        return set_passwords(session, saved)
+
+
+@pytest.fixture
+def separate_processes(monkeypatch):
+    """Cada operación actúa como si estuviera en otro proceso, y espera sin prisa.
+
+    Solo las coordina PostgreSQL. Los turnos y los plazos tienen sus propias pruebas.
+    """
+    monkeypatch.setattr(reservations, "_in_turn", lambda *_: nullcontext())
+    monkeypatch.setattr(authentication, "LOGIN_WAIT", 60)
+    monkeypatch.setattr(authentication, "CHANGE_WAIT", 60)
+    monkeypatch.setattr(sessions, "SESSION_WAIT", 60)

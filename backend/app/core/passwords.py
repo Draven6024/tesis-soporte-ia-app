@@ -8,6 +8,7 @@ si llega por error a un mensaje o a un registro.
 import secrets
 import string
 import unicodedata
+from threading import BoundedSemaphore
 
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
@@ -35,6 +36,12 @@ _hasher = PasswordHasher(
     salt_len=16,
     type=Type.ID,
 )
+
+
+# Hashes que se calculan a la vez en cada proceso: como máximo, 256 MiB de memoria. Los
+# demás esperan su turno.
+MAX_SIMULTANEOUS_HASHES = 4
+_turns = BoundedSemaphore(MAX_SIMULTANEOUS_HASHES)
 
 
 class PasswordPolicyError(ValueError):
@@ -83,7 +90,8 @@ def hash_password(password: SecretStr) -> str:
     """
     if problems := policy_problems(password):
         raise PasswordPolicyError(problems)
-    return _hasher.hash(_normalized(password))
+    with _turns:
+        return _hasher.hash(_normalized(password))
 
 
 def verify_password(password: SecretStr, password_hash: str) -> bool:
@@ -101,7 +109,8 @@ def verify_password(password: SecretStr, password_hash: str) -> bool:
     if len(text) > MAX_LENGTH or not _is_encodable(text):
         return False
     try:
-        return _hasher.verify(password_hash, text)
+        with _turns:
+            return _hasher.verify(password_hash, text)
     except VerifyMismatchError:
         return False
 
