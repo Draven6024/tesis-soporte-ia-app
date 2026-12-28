@@ -6,7 +6,7 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import Mensaje, Usuario
+from app.models import Incidencia, Mensaje, Usuario
 from app.models.incidents import EstadoIncidencia, TipoMensaje
 from app.services.cases import (
     STAFF,
@@ -109,6 +109,19 @@ def add_message(
     case.conversation.fecha_actualizacion = func.clock_timestamp()
     case.save()
     return message
+
+
+def add_system_message(case: Case, contenido: str, incident: Incidencia) -> None:
+    """Lo escribe la aplicación: no tiene remitente."""
+    case.session.add(
+        Mensaje(
+            conversacion_id=case.conversation.id,
+            incidencia_id=incident.id,
+            tipo=TipoMensaje.SISTEMA,
+            contenido=contenido,
+        )
+    )
+    case.conversation.fecha_actualizacion = func.clock_timestamp()
 
 
 def is_description(session: Session, message: Mensaje) -> bool:

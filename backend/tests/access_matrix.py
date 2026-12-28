@@ -182,6 +182,27 @@ ACCESS = {
     ("GET", "/incidents/{id}/messages"): {"incident": EVERYONE},
     ("POST", "/incidents/{id}/messages"): {"incident": EVERYONE},
     ("GET", "/incidents/{id}/events"): {"incident": who(ALWAYS)},
+    # Atención (7 y 8). Antes de aceptar, una incidencia de la proveedora solo se puede
+    # aceptar o, si la reservaron o derivaron a esa persona, rechazar.
+    ("GET", "/attention/tray"): {None: who(ALWAYS)},
+    ("GET", "/attention/pending"): {None: who(ALWAYS)},
+    ("GET", "/attention/technicians"): {None: who(ALWAYS)},
+    ("POST", "/incidents/{id}/accept"): {"offered": who(ALWAYS)},
+    ("POST", "/incidents/{id}/attention-request"): {"incident": CLIENT},
+    ("POST", "/incidents/{id}/assignment"): {"incident": who()},
+    ("POST", "/incidents/{id}/assignment/cancel"): {"incident": who()},
+    # Solo se reservan y se derivan a técnicos: nunca a un administrador.
+    ("POST", "/incidents/{id}/assignment/reject"): {
+        "offered": who(ALWAYS, admin=None)
+    },
+    ("POST", "/incidents/{id}/transfer"): {"incident": who(ALWAYS)},
+    ("POST", "/incidents/{id}/transfer/accept"): {"offered": who(ALWAYS, admin=None)},
+    ("POST", "/incidents/{id}/transfer/reject"): {"offered": who(ALWAYS, admin=None)},
+    ("POST", "/incidents/{id}/transfer/cancel"): {"incident": who(ALWAYS)},
+    ("POST", "/incidents/{id}/interventions"): {"incident": who(ALWAYS)},
+    ("PUT", "/incidents/{id}/priority"): {"incident": who(ALWAYS)},
+    ("GET", "/incidents/{id}/affected-person"): {"incident": who(ALWAYS)},
+    ("GET", "/incidents/{id}/assignments"): {"incident": who(ALWAYS)},
     # Avisos: cada persona, los suyos (11).
     ("GET", "/notifications"): {None: EVERYONE},
     ("GET", "/notifications/unread"): {None: EVERYONE},
@@ -480,7 +501,7 @@ class World:
             return company.conversations[company.actors.get(actor.rol, worker)]
         if target == "conversation":
             return company.conversations[worker]
-        if target == "incident":
+        if target in ("incident", "offered"):
             return company.incidents[worker]
         return getattr(company, "main_ruc" if target == "used_ruc" else target)
 
@@ -493,7 +514,9 @@ class World:
             workers = (company.actors[TRABAJADOR], company.accounts[TRABAJADOR])
             return user_id in (self.id_of(actor), *workers)
         if actor.rol == TECNICO:
-            # Las que atiende. Las conversaciones, ninguna.
+            # Las que atiende. Las conversaciones, ninguna. Se le puede ofrecer cualquiera.
+            if target == "offered":
+                return True
             return target == "incident" and user_id in company.actors.values()
         return True
 
@@ -527,8 +550,9 @@ class World:
             )
         for provider in self.providers.values():
             for company in provider.companies:
-                if target in ("conversation", "own_conversation", "incident"):
-                    kind = "incidents" if target == "incident" else "conversations"
+                if target in ("conversation", "own_conversation", "incident", "offered"):
+                    of_incidents = target in ("incident", "offered")
+                    kind = "incidents" if of_incidents else "conversations"
                     mine = allowed and company in self.companies_of(actor)
                     found.update(
                         id
@@ -606,5 +630,30 @@ class World:
                 "titulo": f"{company.mark} {next(self._numbers)}"
             },
             ("POST", "/incidents/{id}/messages"): message,
+            ("POST", "/incidents/{id}/assignment"): {
+                "tecnico_id": provider.actors[TECNICO]
+            },
+            ("POST", "/incidents/{id}/transfer"): {
+                "tecnico_id": provider.accounts[TECNICO],
+                "motivo": f"Lo pide {company.mark}",
+            },
+            # A una que no existe: perform() indica la verdadera.
+            **{
+                ("POST", f"/incidents/{{id}}/{step}"): {"oferta_id": MISSING}
+                for step in (
+                    "assignment/cancel",
+                    "assignment/reject",
+                    "transfer/accept",
+                    "transfer/reject",
+                    "transfer/cancel",
+                )
+            },
+            ("POST", "/incidents/{id}/interventions"): {
+                "descripcion": f"Llamada a {company.mark}"
+            },
+            ("PUT", "/incidents/{id}/priority"): {
+                "prioridad": "ALTA",
+                "motivo": f"{company.mark} {next(self._numbers)}",
+            },
         }
         return method, path.replace("{id}", str(id)), bodies.get(operation)

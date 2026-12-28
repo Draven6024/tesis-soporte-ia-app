@@ -8,6 +8,7 @@ from datetime import datetime
 from hashlib import sha256
 from uuid import UUID
 
+import attention_effects
 from access_matrix import ADMIN, JEFE, SUCCESS, TECNICO, TRABAJADOR
 from api_tools import add_link, everything, update
 from pydantic import SecretStr
@@ -63,8 +64,14 @@ def perform(world, db, device, actor, case, *, company=None, added=None):
         )
         add_link(db, id, token_hash=f"{world.ruc_number():0>64}")
 
+    attention = attention_effects.applies(path)
+    if attention:
+        attention_effects.prepare(world, db, actor, path, id)
+
     before = saved(db)
     method, url, body = world.request(actor, operation, id, company)
+    if attention:
+        body = attention_effects.answer_for(db, path, id) or body
     answer = device.call(method, url, body if added is None else added | (body or {}))
     assert answer.status_code in SUCCESS, (case, answer.text)
     after = saved(db)
@@ -72,6 +79,11 @@ def perform(world, db, device, actor, case, *, company=None, added=None):
     provider = world.providers[actor.provider]
     if method == "GET":
         assert changed == {}, (case, changed)
+    elif attention:
+        attention_effects.check(
+            world, actor, path, id, body, before, after, changed, _edited
+        )
+        attention_effects.restore(world, db, actor, id)
     else:
         content = answer.json() if answer.content else None
         me = world.id_of(actor)

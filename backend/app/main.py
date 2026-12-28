@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
+    attention,
     auth,
     health,
     incidents,
@@ -72,6 +73,7 @@ def create_app(settings: ApiSettings) -> FastAPI:
     app.include_router(organizations.router)
     app.include_router(users.router)
     app.include_router(incidents.router)
+    app.include_router(attention.router)
     app.include_router(notifications.router)
 
     return app

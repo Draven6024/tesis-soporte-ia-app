@@ -42,7 +42,7 @@ def test_the_table_covers_every_endpoint(app):
         if not path.startswith("/auth/") and path not in ("/health", "/prueba")
     }
     assert found == set(ACCESS)
-    assert len(found) == 48
+    assert len(found) == 64
 
 
 def test_the_table_uses_every_permission_and_no_other():

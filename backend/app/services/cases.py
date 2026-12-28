@@ -2,7 +2,7 @@
 
 Todo lo que cambia una conversación o sus incidencias pasa por open_conversation() u
 open_incident(). Comprueban el alcance, reservan en el orden acordado (proveedora,
-cliente, usuario, conversación e incidencia), vuelven a comprobarlo y confirman todo
+cliente, usuarios, conversación e incidencia), vuelven a comprobarlo y confirman todo
 junto, o nada.
 
 Atender o reportar es una función básica de cada rol: no depende de permisos que se
@@ -45,6 +45,16 @@ class Evento(StrEnum):
     REPORTADA = "REPORTADA"
     ATENCION_SOLICITADA = "ATENCION_SOLICITADA"
     TITULO_CORREGIDO = "TITULO_CORREGIDO"
+    ATENCION_ACEPTADA = "ATENCION_ACEPTADA"
+    ASIGNACION_RESERVADA = "ASIGNACION_RESERVADA"
+    ASIGNACION_RECHAZADA = "ASIGNACION_RECHAZADA"
+    ASIGNACION_CANCELADA = "ASIGNACION_CANCELADA"
+    DERIVACION_SOLICITADA = "DERIVACION_SOLICITADA"
+    DERIVACION_ACEPTADA = "DERIVACION_ACEPTADA"
+    DERIVACION_RECHAZADA = "DERIVACION_RECHAZADA"
+    DERIVACION_CANCELADA = "DERIVACION_CANCELADA"
+    INTERVENCION = "INTERVENCION"
+    PRIORIDAD_CAMBIADA = "PRIORIDAD_CAMBIADA"
 
 
 class ClosedIncident(Exception):
@@ -61,7 +71,14 @@ class SuspendedIncident(Exception):
 
 class NotInAttention(Exception):
     def __init__(self):
-        super().__init__("La incidencia todavía no tiene un técnico que la atienda.")
+        super().__init__("La incidencia no está en atención.")
+
+
+class TechnicianNotAvailable(Exception):
+    """No existe, está inactivo, no es técnico o es de otra proveedora: no se distingue."""
+
+    def __init__(self):
+        super().__init__("No se puede elegir a ese técnico.")
 
 
 # --- Alcance ---
@@ -124,6 +141,16 @@ def incidents_of(access: Access) -> ColumnElement[bool]:
     return and_(same_provider, reach)
 
 
+def incidents_of_provider(access: Access) -> ColumnElement[bool]:
+    """Todas las de la proveedora, para quien responde antes de ser responsable.
+
+    Solo sirve para aceptar o rechazar: no autoriza a leerlas.
+    """
+    if access.rol not in STAFF:
+        return false()
+    return Incidencia.empresa_proveedora_id == access.empresa_proveedora_id
+
+
 def find_conversation(
     session: Session,
     access: Access,
@@ -140,10 +167,12 @@ def find_conversation(
     return row
 
 
-def find_incident(session: Session, access: Access, incident_id: int) -> Incidencia:
+def find_incident(
+    session: Session, access: Access, incident_id: int, reach: Reach = incidents_of
+) -> Incidencia:
     row = session.scalar(
         select(Incidencia)
-        .where(Incidencia.id == incident_id, incidents_of(access))
+        .where(Incidencia.id == incident_id, reach(access))
         .execution_options(populate_existing=True)
     )
     if row is None:
@@ -182,9 +211,29 @@ class Case:
         """Una incidencia cerrada o suspendida es de solo lectura."""
         if self.incident.estado == EstadoIncidencia.CERRADA:
             raise ClosedIncident
-        ruc = self.session.get_one(Ruc, self.incident.ruc_id, populate_existing=True)
-        if self.incident.fecha_suspension is not None or not ruc.estado:
+        if self.suspended():
             raise SuspendedIncident
+
+    def suspended(self) -> bool:
+        """El cliente ya se comprobó al reservarlo."""
+        ruc = self.session.get_one(Ruc, self.incident.ruc_id, populate_existing=True)
+        return self.incident.fecha_suspension is not None or not ruc.estado
+
+
+def _require_technician(
+    session: Session, access: Access, technician_id: int, *, lock: bool = False
+) -> None:
+    query = select(Usuario.id).where(
+        Usuario.id == technician_id,
+        Usuario.empresa_proveedora_id == access.empresa_proveedora_id,
+        Usuario.rol == Rol.TECNICO,
+        Usuario.estado,
+    )
+    if lock:
+        # Nadie puede desactivarlo hasta que termine la transacción.
+        query = query.with_for_update(read=True)
+    if session.scalar(query) is None:
+        raise TechnicianNotAvailable
 
 
 def _reserve(
@@ -193,11 +242,13 @@ def _reserve(
     limit_wait: Callable[[], None],
     client_id: int,
     conversation_id: int,
+    technician_id: int | None = None,
 ) -> tuple[Access, Conversacion]:
     """El cliente queda compartido: no se detiene al resto de sus usuarios.
 
     Mientras tanto nadie puede desactivarlo, ni cambiar sus RUC ni sus cuentas, porque
-    esas operaciones lo reservan en exclusiva.
+    esas operaciones lo reservan en exclusiva. Tampoco se puede desactivar al técnico
+    elegido, si se indica uno.
     """
     access, active = lock_for_attention(
         session, actor.access.usuario_id, client_id, limit_wait
@@ -205,6 +256,9 @@ def _reserve(
     if not active:
         raise InactiveRecord
     limit_wait()
+    if technician_id is not None:
+        _require_technician(session, access, technician_id, lock=True)
+        limit_wait()
     # Los mensajes de una conversación se guardan de uno en uno: así, sus números siguen
     # el orden en que se confirmaron y nadie se salta uno al pedir los siguientes.
     conversation = session.scalars(
@@ -238,16 +292,30 @@ def open_conversation(
 
 @contextmanager
 def open_incident(
-    session: Session, actor: CurrentSession, incident_id: int
+    session: Session,
+    actor: CurrentSession,
+    incident_id: int,
+    *,
+    reach: Reach = incidents_of,
+    technician_id: int | None = None,
+    before_waiting: Callable[[Access, Incidencia], None] = lambda *_: None,
 ) -> Iterator[Case]:
-    """Reserva una incidencia y su conversación, y confirma al terminar."""
+    """Reserva una incidencia y su conversación, y confirma al terminar.
+
+    technician_id es el técnico al que se asigna o se deriva. before_waiting rechaza lo
+    que ya se sabe que no se puede, sin ocupar la incidencia. Como todavía puede cambiar,
+    quien llama lo comprueba otra vez dentro.
+    """
     access = active_user(session, actor.access.usuario_id)
-    found = find_incident(session, access, incident_id)
+    found = find_incident(session, access, incident_id, reach)
+    if technician_id is not None:
+        _require_technician(session, access, technician_id)
+    before_waiting(access, found)
     client_id, conversation_id = found.cliente_empresarial_id, found.conversacion_id
     session.rollback()
     with saving(session, actor, ("conversacion", conversation_id)) as limit_wait:
         access, conversation = _reserve(
-            session, actor, limit_wait, client_id, conversation_id
+            session, actor, limit_wait, client_id, conversation_id, technician_id
         )
         limit_wait()
         session.execute(
@@ -256,5 +324,5 @@ def open_incident(
             .with_for_update(key_share=True)
         )
         # Pudo cambiar de responsable mientras se esperaba.
-        incident = find_incident(session, access, incident_id)
+        incident = find_incident(session, access, incident_id, reach)
         yield Case(session, access, limit_wait, conversation, incident)

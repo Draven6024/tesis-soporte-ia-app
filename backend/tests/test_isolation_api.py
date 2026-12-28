@@ -142,6 +142,7 @@ _OF_PEOPLE = {
     "notification": "SELECT id, usuario_id u FROM notificacion",
 }
 _OF_PEOPLE["own_conversation"] = _OF_PEOPLE["conversation"]
+_OF_PEOPLE["offered"] = _OF_PEOPLE["incident"]
 
 
 def _beyond(row, target, actor, me, provider_id, client_id):
@@ -152,7 +153,7 @@ def _beyond(row, target, actor, me, provider_id, client_id):
         return True
     if actor.rol == JEFE:
         return row.c != client_id or (row.u != me and row.rol != TRABAJADOR)
-    return actor.rol == TECNICO and row.tech != me
+    return actor.rol == TECNICO and target != "offered" and row.tech != me
 
 
 @everyone
@@ -527,7 +528,7 @@ def test_fields_added_by_hand_change_nothing(world, db, actor, whose):
         # perform() comprueba qué filas cambian, con qué valores y a quién pertenecen.
         perform(world, db, device, actor, case, company=company, added=fields)
         tried += 1
-    assert tried == {ADMIN: 41, TECNICO: 29, JEFE: 11}[actor.rol]
+    assert tried == {ADMIN: 48, TECNICO: 37, JEFE: 12}[actor.rol]
 
 
 # --- Sesiones ---

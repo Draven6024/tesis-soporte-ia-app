@@ -20,7 +20,18 @@ from app.services.authentication import (
     UsernameNotAllowed,
     WrongCurrentPassword,
 )
-from app.services.cases import ClosedIncident, NotInAttention, SuspendedIncident
+from app.services.attention import (
+    AwaitingConfirmation,
+    NoLongerPending,
+    NotAvailable,
+    PendingTransfer,
+)
+from app.services.cases import (
+    ClosedIncident,
+    NotInAttention,
+    SuspendedIncident,
+    TechnicianNotAvailable,
+)
 from app.services.changes import (
     DuplicateClient,
     DuplicateEmail,
@@ -90,6 +101,11 @@ _REJECTIONS: dict[type[Exception], tuple[int, str]] = {
     ClosedIncident: (409, "INCIDENCIA_CERRADA"),
     SuspendedIncident: (409, "INCIDENCIA_SUSPENDIDA"),
     NotInAttention: (409, "INCIDENCIA_SIN_ATENDER"),
+    AwaitingConfirmation: (409, "INCIDENCIA_POR_CONFIRMAR"),
+    NotAvailable: (409, "INCIDENCIA_NO_DISPONIBLE"),
+    TechnicianNotAvailable: (409, "TECNICO_NO_DISPONIBLE"),
+    PendingTransfer: (409, "DERIVACION_PENDIENTE"),
+    NoLongerPending: (409, "YA_NO_PENDIENTE"),
     TooManyLinks: (429, "DEMASIADOS_ENLACES"),
     AccountBusy: (503, "CUENTA_OCUPADA"),
 }

@@ -16,6 +16,17 @@ CASE_WRITES = {
     ("POST", "/incidents"): Rol.JEFE_MYPE,
     ("PATCH", "/incidents/{id}"): Rol.TECNICO,
     ("POST", "/incidents/{id}/messages"): Rol.TECNICO,
+    ("POST", "/incidents/{id}/accept"): Rol.TECNICO,
+    ("POST", "/incidents/{id}/attention-request"): Rol.JEFE_MYPE,
+    ("POST", "/incidents/{id}/assignment"): Rol.ADMINISTRADOR_SOPORTE,
+    ("POST", "/incidents/{id}/assignment/cancel"): Rol.ADMINISTRADOR_SOPORTE,
+    ("POST", "/incidents/{id}/assignment/reject"): Rol.TECNICO,
+    ("POST", "/incidents/{id}/transfer"): Rol.ADMINISTRADOR_SOPORTE,
+    ("POST", "/incidents/{id}/transfer/accept"): Rol.TECNICO,
+    ("POST", "/incidents/{id}/transfer/reject"): Rol.TECNICO,
+    ("POST", "/incidents/{id}/transfer/cancel"): Rol.ADMINISTRADOR_SOPORTE,
+    ("POST", "/incidents/{id}/interventions"): Rol.TECNICO,
+    ("PUT", "/incidents/{id}/priority"): Rol.TECNICO,
     ("POST", "/notifications/read"): Rol.ADMINISTRADOR_SOPORTE,
     ("POST", "/notifications/{id}/read"): Rol.ADMINISTRADOR_SOPORTE,
 }
@@ -67,6 +78,18 @@ def notices(db, incident_id):
     return sorted(
         (n.tipo, n.usuario_id) for n in rows(db, "notificacion", incidencia_id=incident_id)
     )
+
+
+def offer(db, incident_id, step):
+    """La petición para responder a la última reserva o derivación de esa incidencia."""
+    kind = step.split("/")[0]
+    if kind == "assignment":
+        found = rows(
+            db, "asignacion_incidencia", incidencia_id=incident_id, origen="ADMINISTRADOR"
+        )
+    else:
+        found = rows(db, "derivacion_incidencia", incidencia_id=incident_id)
+    return {"oferta_id": found[-1].id if found else 2**63 - 1}
 
 
 def give(db, incident_id, technician_id):

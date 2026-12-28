@@ -4,7 +4,7 @@ Un aviso solo guarda su tipo y a qué incidencia o RUC se refiere: nunca textos 
 personales. Cada persona solo alcanza los suyos.
 """
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from enum import StrEnum
 
 from sqlalchemy import Select, func, select, update
@@ -27,6 +27,17 @@ class Aviso(StrEnum):
     INCIDENCIA_EN_TU_NOMBRE = "INCIDENCIA_EN_TU_NOMBRE"
     # Hay una incidencia que atender: a los técnicos y a los administradores.
     INCIDENCIA_EN_BANDEJA = "INCIDENCIA_EN_BANDEJA"
+    # Un técnico la aceptó: a la persona afectada y a quien la reportó.
+    INCIDENCIA_ATENDIDA = "INCIDENCIA_ATENDIDA"
+    # Reservas del administrador: al técnico; el rechazo, a los administradores.
+    ASIGNACION_PENDIENTE = "ASIGNACION_PENDIENTE"
+    ASIGNACION_CANCELADA = "ASIGNACION_CANCELADA"
+    ASIGNACION_RECHAZADA = "ASIGNACION_RECHAZADA"
+    # Derivaciones: al otro técnico y, si no es la misma persona, a quien la pidió.
+    DERIVACION_PENDIENTE = "DERIVACION_PENDIENTE"
+    DERIVACION_ACEPTADA = "DERIVACION_ACEPTADA"
+    DERIVACION_RECHAZADA = "DERIVACION_RECHAZADA"
+    DERIVACION_CANCELADA = "DERIVACION_CANCELADA"
 
 
 # --- Crear ---
@@ -56,15 +67,15 @@ def notify(
     *,
     incidencia_id: int | None = None,
     ruc_id: int | None = None,
-    except_for: int | None = None,
+    except_for: Collection[int] = (),
 ) -> None:
-    """Añade un aviso para cada persona, salvo quien hace la operación."""
+    """Añade un aviso para cada persona, salvo las indicadas en except_for."""
     ids = session.scalars(people) if isinstance(people, Select) else people
     session.add_all(
         Notificacion(
             usuario_id=id, tipo=tipo, incidencia_id=incidencia_id, ruc_id=ruc_id
         )
-        for id in sorted(set(ids) - {except_for})
+        for id in sorted(set(ids).difference(except_for))
     )
 
 
