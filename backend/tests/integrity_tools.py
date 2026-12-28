@@ -102,8 +102,8 @@ VALID = {
     "solicitud_atencion": {"origen": "REPORTE"},
     "asignacion_incidencia": {"origen": "BANDEJA", "estado": "VIGENTE"},
     "derivacion_incidencia": {"motivo": "Necesita revisar la red"},
-    "evento_incidencia": {"tipo": "EVENTO_FICTICIO"},
-    "notificacion": {"tipo": "AVISO_FICTICIO"},
+    "evento_incidencia": {"tipo": "REPORTADA"},
+    "notificacion": {"tipo": "INCIDENCIA_EN_BANDEJA"},
     "evaluacion_incidencia": {"calificacion": 4},
     "evaluacion_tecnico": {},
 }

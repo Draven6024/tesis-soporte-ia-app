@@ -75,7 +75,7 @@ COMPLETE = {
     "empresa_proveedora": 1,
     "usuario": 1,
     "historial_contrasena": 1,
-    "permiso_rol": 16,
+    "permiso_rol": 17,
 }
 
 
@@ -206,7 +206,8 @@ def test_everything_is_created(engine):
         assert history.usuario_id == admin.id
         assert history.contrasena_hash == admin.contrasena_hash
         assert verify_password(PASSWORD, admin.contrasena_hash)
-        assert all(session.scalars(select(PermisoRol.habilitado)))
+        off = select(PermisoRol.permiso).where(~PermisoRol.habilitado)
+        assert session.scalars(off).all() == [Permiso.RUC_CORREGIR_CON_INCIDENCIAS]
 
         # El administrador creado puede ejercer su función.
         assert change_role_permission(

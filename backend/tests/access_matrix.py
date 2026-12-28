@@ -2,11 +2,12 @@
 
 La tabla se escribió a partir de las reglas aprobadas y no del código de la aplicación:
 si se copiara de él, un error parecería correcto. El número que acompaña a cada grupo es
-la sección del documento maestro (v3.14). Todos los datos son ficticios.
+la sección del documento maestro (v3.16). Todos los datos son ficticios.
 """
 
 from dataclasses import dataclass, field
 from itertools import count
+from uuid import uuid4
 
 from api_tools import MOVIL, Device
 from integrity_tools import RUC_B, create_provider, insert
@@ -33,8 +34,9 @@ def reason(response):
 
 # --- La tabla ---
 
-# Los 13 permisos del técnico y los 3 del jefe (5.5).
+# Los 14 permisos del técnico y los 3 del jefe (5.5).
 CONSULTAR = "CLIENTES_CONSULTAR"
+WITH_HISTORY = "RUC_CORREGIR_CON_INCIDENCIAS"
 PERMISSIONS = {
     TECNICO: {
         CONSULTAR,
@@ -42,6 +44,7 @@ PERMISSIONS = {
         "CLIENTES_MODIFICAR",
         "CLIENTES_CAMBIAR_ESTADO",
         "RUC_REGISTRAR_MODIFICAR",
+        WITH_HISTORY,
         "RUC_CAMBIAR_ESTADO",
         "DIRECCIONES_REGISTRAR_MODIFICAR",
         "DIRECCIONES_CAMBIAR_ESTADO",
@@ -62,13 +65,19 @@ PERMISSIONS = {
 ALWAYS = "SIEMPRE"
 
 
-def who(tecnico=None, jefe=None, *, admin=ALWAYS):
-    """Qué necesita cada rol. Quien no aparece no puede; el trabajador, nunca (5.3)."""
-    roles = {ADMIN: admin, TECNICO: tecnico, JEFE: jefe}
+def who(tecnico=None, jefe=None, trabajador=None, *, admin=ALWAYS):
+    """Qué necesita cada rol. Quien no aparece no puede.
+
+    El trabajador no gestiona nada (5.3): solo usa conversaciones, incidencias y avisos.
+    """
+    roles = {ADMIN: admin, TECNICO: tecnico, JEFE: jefe, TRABAJADOR: trabajador}
     return {rol: needed for rol, needed in roles.items() if needed}
 
 
 NOBODY = {}
+EVERYONE = who(ALWAYS, ALWAYS, ALWAYS)
+# Los usuarios de un cliente (6.1, 6.3 y 6.5).
+CLIENT = who(None, ALWAYS, ALWAYS, admin=None)
 
 
 def accounts(suffix, *, seen=False):
@@ -113,7 +122,11 @@ ACCESS = {
     # RUC (5.4 a 5.6).
     ("GET", "/clients/{id}/rucs"): {"client": who(CONSULTAR, ALWAYS)},
     ("POST", "/clients/{id}/rucs"): {"client": who("RUC_REGISTRAR_MODIFICAR")},
-    ("PATCH", "/rucs/{id}"): {"ruc": who("RUC_REGISTRAR_MODIFICAR")},
+    # Con incidencias hace falta otro permiso, además del habitual (M8).
+    ("PATCH", "/rucs/{id}"): {
+        "ruc": who("RUC_REGISTRAR_MODIFICAR"),
+        "used_ruc": who(WITH_HISTORY),
+    },
     ("POST", "/rucs/{id}/deactivate"): {"ruc": who("RUC_CAMBIAR_ESTADO")},
     ("POST", "/rucs/{id}/reactivate"): {"ruc": who("RUC_CAMBIAR_ESTADO")},
     # Direcciones (5.4 a 5.6).
@@ -154,6 +167,26 @@ ACCESS = {
         JEFE: who("ASIGNACIONES_GESTIONAR"),
         TRABAJADOR: who("ASIGNACIONES_GESTIONAR", "ASIGNACIONES_GESTIONAR"),
     },
+    # Conversaciones: los técnicos no las leen (6.2) y solo escribe su dueño.
+    ("GET", "/conversations"): {None: who(None, ALWAYS, ALWAYS)},
+    ("GET", "/conversations/{id}/messages"): {
+        "conversation": who(None, ALWAYS, ALWAYS)
+    },
+    ("POST", "/conversations/{id}/messages"): {"own_conversation": CLIENT},
+    # Incidencias (6.2 a 6.8). Atender es una función básica, no un permiso.
+    ("GET", "/incidents/rucs"): {None: CLIENT},
+    ("POST", "/incidents"): {None: CLIENT},
+    ("GET", "/incidents"): {None: EVERYONE},
+    ("GET", "/incidents/{id}"): {"incident": EVERYONE},
+    ("PATCH", "/incidents/{id}"): {"incident": who(ALWAYS)},
+    ("GET", "/incidents/{id}/messages"): {"incident": EVERYONE},
+    ("POST", "/incidents/{id}/messages"): {"incident": EVERYONE},
+    ("GET", "/incidents/{id}/events"): {"incident": who(ALWAYS)},
+    # Avisos: cada persona, los suyos (11).
+    ("GET", "/notifications"): {None: EVERYONE},
+    ("GET", "/notifications/unread"): {None: EVERYONE},
+    ("POST", "/notifications/read"): {None: EVERYONE},
+    ("POST", "/notifications/{id}/read"): {"notification": EVERYONE},
 }
 
 CASES = [(operation, target) for operation, by in ACCESS.items() for target in by]
@@ -162,6 +195,16 @@ CASES = [(operation, target) for operation, by in ACCESS.items() for target in b
 def needs(rol, operation, target):
     """Lo que ese rol necesita, o None si no puede hacerlo nunca."""
     return ACCESS[operation][target].get(rol)
+
+
+# Permisos que no bastan por sí solos.
+ALSO_NEEDS = {WITH_HISTORY: "RUC_REGISTRAR_MODIFICAR"}
+
+
+def permitted(rol, case, granted):
+    """Si ese rol puede hacerlo teniendo solo esos permisos."""
+    needed = needs(rol, *case)
+    return needed in granted and ALSO_NEEDS.get(needed, needed) in granted
 
 
 # --- El escenario ---
@@ -181,6 +224,9 @@ class Company:
     addresses: list = field(default_factory=list)
     actors: dict = field(default_factory=dict)
     accounts: dict = field(default_factory=dict)
+    # De cada usuario del cliente: su conversación y una incidencia suya.
+    conversations: dict = field(default_factory=dict)
+    incidents: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -190,6 +236,8 @@ class Provider:
     actors: dict
     accounts: dict
     companies: list
+    # Un aviso de cada persona.
+    notifications: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -315,8 +363,24 @@ class World:
                     **owner,
                 )
             provider.companies.append(company)
+            # Las de quienes actúan las atiende el técnico que actúa; las demás, el otro.
+            for people, technician in (
+                (company.actors, provider.actors[TECNICO]),
+                (company.accounts, provider.accounts[TECNICO]),
+            ):
+                for user_id in people.values():
+                    self._attend(connection, provider, company, user_id, technician)
         actors = [*provider.actors.values()]
         actors += [id for c in provider.companies for id in c.actors.values()]
+        people = [*provider.actors.values(), *provider.accounts.values()]
+        for company in provider.companies:
+            people += [*company.actors.values(), *company.accounts.values()]
+        for user_id in people:
+            provider.notifications[user_id] = insert(
+                connection, "notificacion", usuario_id=user_id
+            )
+        # Todos los permisos, también el que empieza deshabilitado.
+        connection.execute(text("UPDATE permiso_rol SET habilitado = true"))
         connection.execute(
             text(
                 "UPDATE usuario SET debe_cambiar_contrasena = false"
@@ -325,6 +389,47 @@ class World:
             {"ids": actors},
         )
         return provider
+
+    @staticmethod
+    def _attend(connection, provider, company, user_id, technician):
+        """Una incidencia de esa persona, atendida por ese técnico."""
+        conversation = connection.scalar(
+            text("SELECT id FROM conversacion WHERE usuario_id = :id"), {"id": user_id}
+        )
+        incident = insert(
+            connection,
+            "incidencia",
+            empresa_proveedora_id=provider.id,
+            cliente_empresarial_id=company.client,
+            conversacion_id=conversation,
+            ruc_id=company.main_ruc,
+            usuario_afectado_id=user_id,
+            creado_por_usuario_id=user_id,
+            tecnico_responsable_id=technician,
+            estado="EN_ATENCION",
+            titulo=company.mark,
+        )
+        connection.execute(
+            text(
+                "INSERT INTO asignacion_incidencia (incidencia_id,"
+                " empresa_proveedora_id, tecnico_usuario_id, origen, estado,"
+                " fecha_creacion, fecha_inicio)"
+                " VALUES (:id, :p, :t, 'BANDEJA', 'VIGENTE', now(), now())"
+            ),
+            {"id": incident, "p": provider.id, "t": technician},
+        )
+        insert(
+            connection,
+            "mensaje",
+            conversacion_id=conversation,
+            incidencia_id=incident,
+            remitente_usuario_id=user_id,
+            contenido=company.mark,
+            identificador_envio=uuid4(),
+        )
+        insert(connection, "evento_incidencia", incidencia_id=incident)
+        company.conversations[user_id] = conversation
+        company.incidents[user_id] = incident
 
     # --- Quién actúa ---
 
@@ -364,10 +469,33 @@ class World:
             return None
         if target in (ADMIN, TECNICO):
             return self.providers[actor.provider].accounts[target]
+        if target == "notification":
+            person = self.id_of(actor)
+            return self.providers[actor.provider].notifications[person]
         company = company or self.companies_of(actor)[-1]
         if target in (JEFE, TRABAJADOR):
             return company.accounts[target]
-        return getattr(company, target)
+        worker = company.actors[TRABAJADOR]
+        if target == "own_conversation":
+            return company.conversations[company.actors.get(actor.rol, worker)]
+        if target == "conversation":
+            return company.conversations[worker]
+        if target == "incident":
+            return company.incidents[worker]
+        return getattr(company, "main_ruc" if target == "used_ruc" else target)
+
+    def _reaches(self, actor, company, user_id, target):
+        """Lo que es de esa persona de un cliente a su alcance (5.3, 6.2 y 7.1)."""
+        if target == "own_conversation" or actor.rol == TRABAJADOR:
+            return user_id == self.id_of(actor)
+        if actor.rol == JEFE:
+            # Lo suyo y lo de sus trabajadores, no lo de otro jefe.
+            workers = (company.actors[TRABAJADOR], company.accounts[TRABAJADOR])
+            return user_id in (self.id_of(actor), *workers)
+        if actor.rol == TECNICO:
+            # Las que atiende. Las conversaciones, ninguna.
+            return target == "incident" and user_id in company.actors.values()
+        return True
 
     @staticmethod
     def _records(provider, company, target):
@@ -378,6 +506,7 @@ class World:
         return {
             "client": [company.client],
             "ruc": company.rucs,
+            "used_ruc": [company.main_ruc],
             "address": company.addresses,
         }[target]
 
@@ -389,8 +518,24 @@ class World:
         """
         allowed = needs(actor.rol, operation, target) is not None
         found = set()
+        if target == "notification":
+            return sorted(
+                id
+                for provider in self.providers.values()
+                for person, id in provider.notifications.items()
+                if person != self.id_of(actor)
+            )
         for provider in self.providers.values():
             for company in provider.companies:
+                if target in ("conversation", "own_conversation", "incident"):
+                    kind = "incidents" if target == "incident" else "conversations"
+                    mine = allowed and company in self.companies_of(actor)
+                    found.update(
+                        id
+                        for person, id in getattr(company, kind).items()
+                        if not (mine and self._reaches(actor, company, person, target))
+                    )
+                    continue
                 if not (allowed and company in self.companies_of(actor)):
                     found.update(self._records(provider, company, target))
         if target == actor.rol:
@@ -411,6 +556,10 @@ class World:
             "nombres": company.mark,
             "apellidos": "Peña",
             "correo": self.email(),
+        }
+        message = {
+            "contenido": f"Hola, {company.mark}",
+            "identificador_envio": str(uuid4()),
         }
         bodies = {
             ("PATCH", "/permissions"): {
@@ -446,5 +595,16 @@ class World:
                 "principal_id": company.address,
                 "adicionales": [company.main_address],
             },
+            ("POST", "/conversations/{id}/messages"): message,
+            ("POST", "/incidents"): {
+                "ruc_id": company.main_ruc,
+                "descripcion": f"{company.mark} no imprime",
+                "identificador_envio": str(uuid4()),
+                "confirma_nueva": True,
+            },
+            ("PATCH", "/incidents/{id}"): {
+                "titulo": f"{company.mark} {next(self._numbers)}"
+            },
+            ("POST", "/incidents/{id}/messages"): message,
         }
         return method, path.replace("{id}", str(id)), bodies.get(operation)

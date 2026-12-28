@@ -26,6 +26,7 @@ from api_tools import (
     update,
     user_of,
 )
+from incident_tools import CASE_WRITES
 from integrity_tools import (
     CURRENT,
     NEW,
@@ -137,7 +138,8 @@ def test_every_operation_that_changes_data_is_tested_here(app):
         for method in methods
         if method != "get" and not path.startswith("/auth/")
     }
-    assert found == set(WRITES)
+    assert found == set(WRITES) | set(CASE_WRITES)
+    assert not set(WRITES) & set(CASE_WRITES)
 
 
 @pytest.mark.parametrize("operation", WRITES, ids=" ".join)

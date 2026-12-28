@@ -647,6 +647,9 @@ def test_cors_only_allows_the_configured_origins(app):
     assert allowed.status_code == 200
     assert allowed.headers["access-control-allow-origin"] == WEB
     assert allowed.headers["access-control-allow-credentials"] == "true"
+    # Las peticiones automáticas de la web, que no cuentan como actividad.
+    background = "authorization,x-segundo-plano,x-soporte-web"
+    assert preflight(app, WEB, method="GET", headers=background).status_code == 200
 
     for origin in ("https://malo.example", "null", "http://web.example"):
         denied = preflight(app, origin)

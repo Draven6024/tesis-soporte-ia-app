@@ -311,6 +311,22 @@ def ensure_current(
         raise InvalidSession
 
 
+def ensure_open(session: Session, current: CurrentSession) -> None:
+    """Comprueba otra vez la sesión para una lectura, sin reservarla."""
+    row = session.scalar(
+        select(SesionUsuario)
+        .where(SesionUsuario.identificador == current.sesion)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        row is None
+        or row.fecha_revocacion is not None
+        or current.token.has_expired()
+        or _has_expired(row, current_time(session))
+    ):
+        raise InvalidSession
+
+
 def _active_access(session: Session, usuario_id: int) -> Access:
     """Exige cuenta, cliente y proveedora activos. No cierra la sesión si no lo están.
 

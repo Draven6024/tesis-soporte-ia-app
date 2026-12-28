@@ -36,6 +36,7 @@ MIGRATIONS = {
         "evaluacion_incidencia",
         "evaluacion_tecnico",
     },
+    "b27c41d09e6a": set(),
 }
 HEAD = list(MIGRATIONS)[-1]
 CONTROL_TABLE = "alembic_version"
@@ -238,6 +239,43 @@ def test_existing_client_accounts_receive_their_conversation(
 
         command.downgrade(config, "6986b7ea07e2")
         assert rows(migrated_engine, users) == before
+    finally:
+        command.upgrade(config, "head")
+        if not database_lock.lost:
+            delete_all_rows(migrated_engine)
+
+
+def test_existing_providers_receive_the_new_permission_disabled(
+    migrated_engine, database_settings, database_lock
+):
+    config = alembic_config(database_settings)
+    every = (
+        "SELECT empresa_proveedora_id, rol, permiso, habilitado FROM permiso_rol"
+        " ORDER BY id"
+    )
+
+    try:
+        command.downgrade(config, "5d910ffb14e5")
+        with migrated_engine.begin() as connection:
+            providers = [
+                insert(connection, "empresa_proveedora", ruc=f"2000000000{n}")
+                for n in (1, 2)
+            ]
+            for provider in providers:
+                insert(connection, "permiso_rol", empresa_proveedora_id=provider)
+        before = rows(migrated_engine, every)
+
+        command.upgrade(config, "head")
+        assert [tuple(row) for row in rows(migrated_engine, every)] == [
+            *(tuple(row) for row in before),
+            *(
+                (provider, "TECNICO", "RUC_CORREGIR_CON_INCIDENCIAS", False)
+                for provider in providers
+            ),
+        ]
+
+        command.downgrade(config, "5d910ffb14e5")
+        assert rows(migrated_engine, every) == before
     finally:
         command.upgrade(config, "head")
         if not database_lock.lost:

@@ -34,7 +34,9 @@ ADMIN, TECNICO, JEFE, TRABAJADOR = Rol
 
 # Se escriben aquí, y no se toman del código, para detectar cambios en la lista aprobada
 # (documento maestro, sección 5.5).
+WITH_HISTORY = "RUC_CORREGIR_CON_INCIDENCIAS"
 TECHNICIAN_PERMISSIONS = {
+    WITH_HISTORY,
     "CLIENTES_CONSULTAR",
     "CLIENTES_REGISTRAR",
     "CLIENTES_MODIFICAR",
@@ -49,6 +51,8 @@ TECHNICIAN_PERMISSIONS = {
     "TRABAJADORES_CAMBIAR_ESTADO",
     "ASIGNACIONES_GESTIONAR",
 }
+# Los que tiene un técnico al crear la proveedora.
+INITIAL = TECHNICIAN_PERMISSIONS - {WITH_HISTORY}
 MANAGER_PERMISSIONS = {
     "TRABAJADORES_REGISTRAR_MODIFICAR",
     "TRABAJADORES_CAMBIAR_ESTADO",
@@ -121,17 +125,19 @@ def test_catalog_is_the_approved_one():
     assert set(Permiso) == TECHNICIAN_PERMISSIONS | ADMIN_PERMISSIONS
 
 
-def test_new_providers_start_with_everything_enabled(session, a):
+def test_new_providers_start_with_the_approved_values(session, a):
+    """Todo habilitado, salvo corregir un RUC con historial de incidencias (5.5)."""
     rows = session.scalars(select(PermisoRol)).all()
 
     assert {(r.rol, r.permiso) for r in rows} == set(ALL_CONFIGURABLE)
-    assert len(rows) == 16
-    assert all(r.habilitado and r.empresa_proveedora_id == a["id"] for r in rows)
+    assert len(rows) == 17
+    assert all(r.empresa_proveedora_id == a["id"] for r in rows)
+    assert [(r.rol, r.permiso) for r in rows if not r.habilitado] == [(TECNICO, WITH_HISTORY)]
 
 
 def test_permissions_of_each_role(session, a):
     assert granted(session, a, ADMIN) == set(Permiso)
-    assert granted(session, a, TECNICO) == TECHNICIAN_PERMISSIONS
+    assert granted(session, a, TECNICO) == INITIAL
     assert granted(session, a, JEFE) == MANAGER_PERMISSIONS
     assert granted(session, a, TRABAJADOR) == set()
 
@@ -141,6 +147,7 @@ def test_permissions_of_each_role(session, a):
 
 @pytest.mark.parametrize(("rol", "permiso"), ALL_CONFIGURABLE)
 def test_each_permission_is_independent(session, a, rol, permiso):
+    session.execute(text("UPDATE permiso_rol SET habilitado = true"))
     before = {r: granted(session, a, r) for r in Rol}
 
     target = {"rol": rol, "permiso": permiso}
@@ -281,7 +288,7 @@ NOT_CONFIGURABLE = [
 @pytest.mark.parametrize("value", [True, False])
 def test_fixed_and_forbidden_permissions_cannot_be_changed(session, a, value):
     """Incluye todos los del administrador y los límites de cada rol."""
-    assert len(NOT_CONFIGURABLE) == 16 * 4 - 16
+    assert len(NOT_CONFIGURABLE) == 17 * 4 - 17
 
     before = {rol: granted(session, a, rol) for rol in Rol}
     with unchanged(session):
@@ -321,7 +328,7 @@ def test_an_inactive_client_suspends_its_users_but_not_support(session, a):
 
     assert granted(session, a, JEFE) == set()
     # El personal de soporte sigue llegando al cliente: debe poder reactivarlo.
-    assert granted(session, a, TECNICO) == TECHNICIAN_PERMISSIONS
+    assert granted(session, a, TECNICO) == INITIAL
     assert granted(session, a, ADMIN) == set(Permiso)
 
 
@@ -331,7 +338,7 @@ def test_an_inactive_provider_suspends_everyone(session, a, b):
     assert all(granted(session, a, rol) == set() for rol in Rol)
     with unchanged(session), pytest.raises(AccessDenied):
         change_role_permission(session, a[ADMIN], **CHANGE, habilitado=False)
-    assert granted(session, b, TECNICO) == TECHNICIAN_PERMISSIONS
+    assert granted(session, b, TECNICO) == INITIAL
 
 
 # --- Auditoría ---
@@ -415,13 +422,15 @@ def test_the_change_and_its_record_are_saved_or_discarded_together(
         assert change_role_permission(session, saved[ADMIN], **CHANGE, habilitado=False)
         session.commit()
     rows, entries = saved_state(migrated_engine)
-    assert [enabled for _, enabled in rows].count(False) == entries == 1
+    was_enabled = [enabled for _, enabled in before[0]].count(True)
+    assert [enabled for _, enabled in rows].count(True) == was_enabled - 1
+    assert entries == 1
 
 
 def test_a_change_applies_to_sessions_already_open(migrated_engine, saved):
     with Session(migrated_engine) as technician, Session(migrated_engine) as admin:
         # Tiene los permisos en memoria y su transacción sigue abierta.
-        assert len(technician.scalars(select(PermisoRol)).all()) == 16
+        assert len(technician.scalars(select(PermisoRol)).all()) == 17
         assert allowed(technician, saved, saved[TECNICO], CHANGE["permiso"])
 
         change_role_permission(admin, saved[ADMIN], **CHANGE, habilitado=False)

@@ -1,11 +1,12 @@
 """Cambios de clientes, cuentas y lo que contienen: permiso, reserva y confirmación.
 
-change() es la única entrada. Comprueba el permiso, reserva lo necesario en el orden
-acordado, vuelve a comprobarlo y lo confirma todo junto, o nada. Antes de confirmar
-comprueba también que la sesión de quien actúa siga abierta.
+Para ellos, change() es la única entrada. Comprueba el permiso, reserva lo necesario en
+el orden acordado, vuelve a comprobarlo y lo confirma todo junto, o nada. Antes de
+confirmar comprueba también que la sesión de quien actúa siga abierta. Esa última parte,
+saving(), la usan también las conversaciones y las incidencias.
 """
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Hashable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -52,6 +53,13 @@ class DuplicateUsername(Exception):
         super().__init__("Ese nombre de usuario ya está en uso.")
 
 
+class DuplicateMessage(Exception):
+    """El identificador del envío ya se usó para otra cosa."""
+
+    def __init__(self):
+        super().__init__("Ese identificador de envío ya se usó con otro contenido.")
+
+
 # Lo decide PostgreSQL al guardar: comprobarlo antes no bastaría si dos personas
 # registran lo mismo a la vez.
 _DUPLICATES = {
@@ -59,6 +67,7 @@ _DUPLICATES = {
     "uq_ruc_empresa_proveedora_id_numero_ruc": DuplicateRuc,
     "uq_usuario_correo": DuplicateEmail,
     "uq_usuario_nombre_usuario": DuplicateUsername,
+    "uq_mensaje_remitente_usuario_id_identificador_envio": DuplicateMessage,
 }
 
 
@@ -101,6 +110,30 @@ def save(session: Session, limit_wait: Callable[[], None]) -> None:
 
 
 @contextmanager
+def saving(
+    session: Session, actor: CurrentSession, turn: Hashable
+) -> Iterator[Callable[[], None]]:
+    """Espera turno y, al terminar, lo confirma todo junto, o nada.
+
+    Quien llama comprueba el acceso antes, para no ocupar turnos ajenos, y otra vez
+    dentro, con todo reservado. Entrega la función que limita las esperas.
+    """
+    with reserved(session, turn, CHANGE_WAIT) as limit_wait:
+        try:
+            yield limit_wait
+            save(session, limit_wait)
+            # Lo último, porque pudo cerrarse o vencer durante cualquiera de las esperas.
+            ensure_current(session, actor, limit_wait)
+            # La respuesta usa estos datos: así no hace falta volver a leerlos.
+            session.expire_on_commit = False
+            session.commit()
+        except Exception:
+            # Libera las filas antes que el turno.
+            session.rollback()
+            raise
+
+
+@contextmanager
 def change(
     session: Session,
     actor: CurrentSession,
@@ -124,25 +157,14 @@ def change(
     else:
         turn = ("cliente", client_id)
 
-    with reserved(session, turn, CHANGE_WAIT) as limit_wait:
-        try:
-            access, client = lock_for_change(
-                session,
-                usuario_id,
-                permiso,
-                limit_wait,
-                cliente_empresarial_id=client_id,
-            )
-            if client is not None and not client.estado and not even_if_inactive:
-                raise InactiveRecord
-            yield Change(session, access, client, limit_wait)
-            save(session, limit_wait)
-            # Lo último, porque pudo cerrarse o vencer durante cualquiera de las esperas.
-            ensure_current(session, actor, limit_wait)
-            # La respuesta usa estos datos: así no hace falta volver a leerlos.
-            session.expire_on_commit = False
-            session.commit()
-        except Exception:
-            # Libera las filas antes que el turno.
-            session.rollback()
-            raise
+    with saving(session, actor, turn) as limit_wait:
+        access, client = lock_for_change(
+            session,
+            usuario_id,
+            permiso,
+            limit_wait,
+            cliente_empresarial_id=client_id,
+        )
+        if client is not None and not client.estado and not even_if_inactive:
+            raise InactiveRecord
+        yield Change(session, access, client, limit_wait)

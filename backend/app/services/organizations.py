@@ -18,6 +18,7 @@ from app.models import (
     ClienteEmpresarial,
     DireccionRuc,
     EmpresaProveedora,
+    Incidencia,
     Ruc,
     Usuario,
     UsuarioDireccion,
@@ -28,6 +29,8 @@ from app.services.permissions import (
     Access,
     AccessDenied,
     Permiso,
+    active_user,
+    require_also,
     require_client_access,
 )
 from app.services.recovery import MotivoEnlace, close_access
@@ -265,6 +268,11 @@ def _client_of_address(session: Session, address_id: int) -> int:
     )
 
 
+def _has_incidents(session: Session, ruc_id: int) -> bool:
+    query = select(Incidencia.id).where(Incidencia.ruc_id == ruc_id).limit(1)
+    return session.scalar(query) is not None
+
+
 def change_ruc(
     session: Session,
     actor: CurrentSession,
@@ -277,9 +285,20 @@ def change_ruc(
     """Cambia la razón social o corrige el número, si estaba mal escrito.
 
     Corregir el número exige declarar CORRECTION_STATEMENT y se anota en la auditoría.
+    Si el RUC ya tiene incidencias, un técnico necesita además un permiso específico. Las
+    incidencias y sus mensajes no cambian.
     None significa que ese dato no cambia.
     """
     client_id = _client_of_ruc(session, ruc_id)
+    extra = Permiso.RUC_CORREGIR_CON_INCIDENCIAS
+    if (
+        numero_ruc is not None
+        and numero_ruc != session.get_one(Ruc, ruc_id).numero_ruc
+        and _has_incidents(session, ruc_id)
+    ):
+        # Antes de esperar, para que nadie ocupe al cliente sin poder terminar.
+        require_also(session, active_user(session, actor.access.usuario_id), extra)
+    session.rollback()
     permiso = Permiso.RUC_REGISTRAR_MODIFICAR
     with change(session, actor, permiso, client_id) as current:
         # Con el cliente reservado, nadie más puede cambiar sus RUC.
@@ -289,6 +308,10 @@ def change_ruc(
         if razon_social is not None:
             ruc.razon_social = razon_social
         if numero_ruc is not None and numero_ruc != ruc.numero_ruc:
+            # Con el cliente reservado, tampoco puede registrarse otra entretanto.
+            used = _has_incidents(session, ruc_id)
+            if used:
+                require_also(session, current.access, extra, current.limit_wait)
             if not confirma_correccion:
                 raise CorrectionNotConfirmed
             _refuse_own_ruc(session, current.access, numero_ruc)
@@ -299,6 +322,7 @@ def change_ruc(
                 ruc,
                 valor_anterior=previous,
                 valor_nuevo=numero_ruc,
+                **({"tenia_incidencias": True} if used else {}),
                 declaracion_responsable=CORRECTION_STATEMENT,
             )
     return ruc

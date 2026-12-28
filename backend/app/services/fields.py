@@ -31,6 +31,24 @@ def unify(text: str) -> str:
     return unicodedata.normalize("NFC", text).strip()
 
 
+def clean_long_text(model: type[Base], column: str, value: str) -> str:
+    """Valida un texto de varias líneas, como un mensaje; si no sirve, InvalidText.
+
+    Lo devuelve tal como se recibió: un mensaje se conserva íntegro.
+    """
+    kinds = {unicodedata.category(c) for c in value if c not in "\r\n\t"}
+    # Caracteres de control o que no se pueden guardar. Los invisibles que unen un emoji
+    # sí se admiten, pero no bastan para que haya texto.
+    if kinds & {"Cc", "Cs"}:
+        raise InvalidText("Contiene caracteres no válidos.")
+    if not any(kind[0] not in "CZ" for kind in kinds):
+        raise InvalidText("Es obligatorio.")
+    maximum = model.__table__.c[column].type.length
+    if len(value) > maximum:
+        raise InvalidText(f"Admite como máximo {maximum} caracteres.")
+    return value
+
+
 def clean_value(
     model: type[Base], column: str, value: str | None, *, required: bool = False
 ) -> str | None:

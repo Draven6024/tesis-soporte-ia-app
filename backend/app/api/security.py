@@ -22,11 +22,13 @@ from app.services.sessions import (
     InvalidSession,
     SessionTokens,
     TipoDispositivo,
+    ensure_open,
     validate_session,
 )
 
 COOKIE = "refresh_token"
 WEB_HEADER = "X-Soporte-Web"
+BACKGROUND_HEADER = "X-Segundo-Plano"
 # Limita la cookie a los endpoints de autenticación.
 AUTH_PATH = "/auth"
 
@@ -138,6 +140,14 @@ def allow_temporary_password(
     session: DatabaseSession,
     key: Key,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    background: Annotated[
+        str | None,
+        Header(
+            alias=BACKGROUND_HEADER,
+            description="1 si la petición es automática, como buscar mensajes nuevos:"
+            " no cuenta como actividad de la persona.",
+        ),
+    ] = None,
 ) -> CurrentSession:
     """Exige una sesión válida, aunque falte cambiar la contraseña temporal.
 
@@ -147,7 +157,12 @@ def allow_temporary_password(
     if credentials is None:
         raise InvalidSession
     try:
-        return validate_session(session, key, SecretStr(credentials.credentials))
+        return validate_session(
+            session,
+            key,
+            SecretStr(credentials.credentials),
+            activity=background != "1",
+        )
     except InvalidSession:
         # Libera la fila y la conexión ya, sin esperar a que termine la respuesta.
         session.rollback()
@@ -167,3 +182,20 @@ def require_user(
 CurrentUser = Annotated[CurrentSession, Depends(require_user)]
 # Solo para lo imprescindible hasta cambiar la contraseña temporal.
 UserWithAnyPassword = Annotated[CurrentSession, Depends(allow_temporary_password)]
+
+
+def open_snapshot(current: CurrentUser, session: DatabaseSession) -> Session:
+    """Para las consultas: todas ven la base en un mismo instante.
+
+    Sin esto, entre comprobar el acceso y leer podría perderse el acceso y escribirse
+    algo nuevo, que se entregaría. La sesión se comprueba dentro de esa misma imagen; la
+    cuenta y el alcance los comprueba cada servicio.
+    """
+    session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    ensure_open(session, current)
+    return session
+
+
+# En lugar de DatabaseSession, en los endpoints que solo consultan conversaciones,
+# incidencias o avisos.
+SnapshotSession = Annotated[Session, Depends(open_snapshot)]

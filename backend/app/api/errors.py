@@ -2,6 +2,7 @@
 
 import logging
 import traceback
+from datetime import datetime
 
 import psycopg
 from fastapi import FastAPI, Request
@@ -19,14 +20,17 @@ from app.services.authentication import (
     UsernameNotAllowed,
     WrongCurrentPassword,
 )
+from app.services.cases import ClosedIncident, NotInAttention, SuspendedIncident
 from app.services.changes import (
     DuplicateClient,
     DuplicateEmail,
+    DuplicateMessage,
     DuplicateRuc,
     DuplicateUsername,
     InactiveRecord,
 )
 from app.services.fields import InvalidText
+from app.services.incidents import PossibleDuplicates, RucNotAvailable
 from app.services.organizations import (
     CorrectionNotConfirmed,
     LastAddress,
@@ -81,6 +85,11 @@ _REJECTIONS: dict[type[Exception], tuple[int, str]] = {
     LastAddress: (409, "ULTIMA_DIRECCION"),
     LastRucNotConfirmed: (409, "ULTIMO_RUC_SIN_CONFIRMAR"),
     InactiveRecord: (409, "REGISTRO_INACTIVO"),
+    RucNotAvailable: (409, "RUC_NO_DISPONIBLE"),
+    DuplicateMessage: (409, "ENVIO_REPETIDO"),
+    ClosedIncident: (409, "INCIDENCIA_CERRADA"),
+    SuspendedIncident: (409, "INCIDENCIA_SUSPENDIDA"),
+    NotInAttention: (409, "INCIDENCIA_SIN_ATENDER"),
     TooManyLinks: (429, "DEMASIADOS_ENLACES"),
     AccountBusy: (503, "CUENTA_OCUPADA"),
 }
@@ -113,6 +122,19 @@ class AffectedUsersResponse(ErrorResponse):
     usuarios: list[AffectedUser]
 
 
+class PossibleDuplicate(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    titulo: str
+    fecha_creacion: datetime
+
+
+class PossibleDuplicatesResponse(ErrorResponse):
+    # Vacío si el rechazo se debe a otro motivo.
+    incidencias: list[PossibleDuplicate] = []
+
+
 class InvalidDataResponse(ErrorResponse):
     errores: list[InvalidField]
 
@@ -143,6 +165,15 @@ def _respond_affected_users(_: Request, error: UsersAffected) -> JSONResponse:
         usuarios=[AffectedUser.model_validate(user) for user in error.usuarios],
     )
     return JSONResponse(body.model_dump(), status_code=409)
+
+
+def _respond_duplicates(_: Request, error: PossibleDuplicates) -> JSONResponse:
+    body = PossibleDuplicatesResponse(
+        detail=str(error),
+        codigo="POSIBLES_DUPLICADOS",
+        incidencias=[PossibleDuplicate.model_validate(i) for i in error.incidencias],
+    )
+    return JSONResponse(body.model_dump(mode="json"), status_code=409)
 
 
 def _message(error: dict) -> str | None:
@@ -233,4 +264,5 @@ def add_error_handlers(app: FastAPI) -> None:
     for rejection in _REJECTIONS:
         app.add_exception_handler(rejection, _respond_rejection)
     app.add_exception_handler(UsersAffected, _respond_affected_users)
+    app.add_exception_handler(PossibleDuplicates, _respond_duplicates)
     app.add_exception_handler(RequestValidationError, _respond_invalid_data)

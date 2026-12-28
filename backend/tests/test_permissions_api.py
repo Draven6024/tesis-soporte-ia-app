@@ -21,6 +21,7 @@ from app.services.permissions import (
 ADMIN, TECNICO, JEFE, TRABAJADOR = Rol
 PATH = "/permissions"
 ADDRESSES = Permiso.ASIGNACIONES_GESTIONAR
+WITH_HISTORY = Permiso.RUC_CORREGIR_CON_INCIDENCIAS
 
 
 @pytest.fixture
@@ -32,6 +33,10 @@ def values(device):
     response = device.call("GET", PATH)
     assert response.status_code == 200
     return {(p["rol"], p["permiso"]): p["habilitado"] for p in response.json()}
+
+
+def disabled(device):
+    return [key for key, enabled in values(device).items() if not enabled]
 
 
 def change(device, permiso=ADDRESSES, habilitado=False, rol=TECNICO):
@@ -47,8 +52,11 @@ def records(db):
 def test_the_administrator_sees_every_configurable_permission(admin):
     found = admin.call("GET", PATH).json()
 
-    assert len(found) == 16
-    assert values(admin) == {(r, p): True for r in CONFIGURABLE for p in CONFIGURABLE[r]}
+    assert len(found) == 17
+    # El único que empieza deshabilitado (M8).
+    assert values(admin) == {
+        (r, p): p != WITH_HISTORY for r in CONFIGURABLE for p in CONFIGURABLE[r]
+    }
     # Siempre en el mismo orden, para que la pantalla no cambie al consultarla otra vez.
     assert found == admin.call("GET", PATH).json()
 
@@ -59,6 +67,7 @@ def test_a_change_applies_to_the_next_request_and_is_recorded(
     client = {"cliente_empresarial_id": people["client"]}
     with Session(migrated_engine) as session:
         require_permission(session, people[TECNICO], ADDRESSES, **client)
+    before = values(admin)
 
     response = change(admin)
 
@@ -68,7 +77,7 @@ def test_a_change_applies_to_the_next_request_and_is_recorded(
         "permiso": "ASIGNACIONES_GESTIONAR",
         "habilitado": False,
     }
-    changed = {key for key, enabled in values(admin).items() if not enabled}
+    changed = {key for key, enabled in values(admin).items() if enabled != before[key]}
     # El mismo permiso del jefe no cambia.
     assert changed == {("TECNICO", "ASIGNACIONES_GESTIONAR")}
     with Session(migrated_engine) as session, pytest.raises(AccessDenied):
@@ -93,7 +102,8 @@ def test_only_the_administrator_has_access(connect, db, rol):
     assert code(device.call("GET", PATH)) == (403, "SIN_AUTORIZACION")
     assert code(change(device, habilitado=False)) == (403, "SIN_AUTORIZACION")
     assert records(db) == []
-    assert all(db.scalars(select(PermisoRol.habilitado)))
+    off = select(PermisoRol.permiso).where(~PermisoRol.habilitado)
+    assert db.scalars(off).all() == [WITH_HISTORY]
 
 
 def test_each_provider_has_its_own_permissions(admin, migrated_engine, db, people):
@@ -108,7 +118,7 @@ def test_each_provider_has_its_own_permissions(admin, migrated_engine, db, peopl
             {"id": other["id"], "kept": ADDRESSES},
         )
 
-    assert all(values(admin).values())
+    assert disabled(admin) == [(TECNICO, WITH_HISTORY)]
     # No se puede indicar otra proveedora: el campo se ignora.
     body = {"rol": "JEFE_MYPE", "permiso": ADDRESSES, "habilitado": False}
     admin.call("PATCH", PATH, body | {"empresa_proveedora_id": other["id"]})
@@ -166,10 +176,11 @@ def test_a_missing_or_unknown_row_is_shown_as_it_works(admin, db):
 
     found = values(admin)
 
-    assert len(found) == 16
+    assert len(found) == 17
     assert {key for key, enabled in found.items() if not enabled} == {
         ("JEFE_MYPE", ADDRESSES),
         ("TECNICO", ADDRESSES),
+        ("TECNICO", WITH_HISTORY),
     }
 
 
@@ -191,7 +202,7 @@ def test_a_busy_row_is_reported_and_nothing_changes(
         assert code(response) == (503, "CUENTA_OCUPADA")
 
     assert records(db) == []
-    assert all(values(admin).values())
+    assert disabled(admin) == [(TECNICO, WITH_HISTORY)]
 
 
 @pytest.mark.parametrize(

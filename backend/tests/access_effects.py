@@ -6,8 +6,9 @@ antes y de después: solo pueden cambiar las previstas, y con los valores enviad
 
 from datetime import datetime
 from hashlib import sha256
+from uuid import UUID
 
-from access_matrix import JEFE, SUCCESS, TECNICO, TRABAJADOR
+from access_matrix import ADMIN, JEFE, SUCCESS, TECNICO, TRABAJADOR
 from api_tools import add_link, everything, update
 from pydantic import SecretStr
 
@@ -73,6 +74,14 @@ def perform(world, db, device, actor, case, *, company=None, added=None):
         assert changed == {}, (case, changed)
     else:
         content = answer.json() if answer.content else None
+        me = world.id_of(actor)
+        if path in ("/incidents", "/conversations/{id}/messages") or path.startswith(
+            ("/incidents/", "/notifications/")
+        ):
+            _check_attention(
+                path, id, body, content, me, provider, before, after, changed
+            )
+            return
         _check(path, id, body, content, provider, before, after, changed)
 
     if path.endswith("/deactivate"):
@@ -80,7 +89,13 @@ def perform(world, db, device, actor, case, *, company=None, added=None):
 
 
 # Las pone PostgreSQL al crear la fila.
-AUTOMATIC = {"id", "fecha_registro", "fecha_creacion", "fecha_asignacion"}
+AUTOMATIC = {
+    "id",
+    "fecha_registro",
+    "fecha_creacion",
+    "fecha_asignacion",
+    "fecha_hora",
+}
 
 
 def _is_new(row, **expected):
@@ -233,6 +248,131 @@ def _check_account(rol, client_id, body, content, provider, after, changed):
         bloqueado_hasta=None,
         ultimo_acceso=None,
         estado=True,
+    )
+
+
+def _check_attention(path, id, body, content, me, provider, before, after, changed):
+    """Conversaciones, incidencias y avisos."""
+    if path.startswith("/notifications/"):
+        # Solo los propios que estaban sin leer; puede no quedar ninguno.
+        mine = {
+            row.id
+            for row in before["notificacion"].values()
+            if row.usuario_id == me and row.fecha_lectura is None
+        }
+        if path != "/notifications/read":
+            mine &= {id}
+        assert changed == ({"notificacion": mine} if mine else {})
+        for row in mine:
+            edited = _edited(before["notificacion"][row], after["notificacion"][row])
+            assert set(edited) == {"fecha_lectura"}
+        return
+    if path == "/incidents/{id}":
+        assert set(changed) == {"incidencia", "evento_incidencia"}
+        assert changed["incidencia"] == {id}
+        edited = _edited(before["incidencia"][id], after["incidencia"][id])
+        assert edited == {"titulo": body["titulo"]}
+        (event,) = changed["evento_incidencia"]
+        _is_new(
+            after["evento_incidencia"][event],
+            incidencia_id=id,
+            usuario_id=me,
+            tipo="TITULO_CORREGIDO",
+            detalle={},
+        )
+        return
+
+    # Un mensaje, y con él quizá una incidencia nueva.
+    expected = {"mensaje": {content["id"]}}
+    if path == "/incidents":
+        incident = content["id"]
+        (message,) = changed["mensaje"]
+        expected = {"mensaje": {message}, "incidencia": {incident}}
+        text = body["descripcion"]
+        (conversation,) = changed["conversacion"]
+        owner = after["conversacion"][conversation]
+        assert owner.usuario_id == me
+        _is_new(
+            after["incidencia"][incident],
+            empresa_proveedora_id=provider.id,
+            cliente_empresarial_id=owner.cliente_empresarial_id,
+            conversacion_id=conversation,
+            ruc_id=body["ruc_id"],
+            usuario_afectado_id=me,
+            creado_por_usuario_id=me,
+            titulo=text,
+            estado="ABIERTA",
+            espera_respuesta=False,
+            **dict.fromkeys(
+                (
+                    "tecnico_responsable_id",
+                    "prioridad_actual",
+                    "prioridad_sugerida_ia",
+                    "motivo_prioridad",
+                    "fecha_resolucion",
+                    "fecha_limite_confirmacion",
+                    "fecha_limite_respuesta",
+                    "fecha_suspension",
+                    "fecha_cierre",
+                    "motivo_cierre",
+                )
+            ),
+        )
+        (request,) = expected["solicitud_atencion"] = changed["solicitud_atencion"]
+        _is_new(
+            after["solicitud_atencion"][request],
+            incidencia_id=incident,
+            empresa_proveedora_id=provider.id,
+            solicitada_por_usuario_id=me,
+            origen="REPORTE",
+            estado="PENDIENTE",
+            atendida_por_usuario_id=None,
+            fecha_atencion=None,
+        )
+        expected["evento_incidencia"] = changed["evento_incidencia"]
+        events = [after["evento_incidencia"][e] for e in expected["evento_incidencia"]]
+        assert {(e.incidencia_id, e.usuario_id, e.tipo) for e in events} == {
+            (incident, me, "REPORTADA"),
+            (incident, me, "ATENCION_SOLICITADA"),
+        }
+        expected["notificacion"] = changed["notificacion"]
+        told = [after["notificacion"][n] for n in expected["notificacion"]]
+        people = {
+            row.id
+            for row in after["usuario"].values()
+            if row.empresa_proveedora_id == provider.id and row.estado
+            and row.rol in (ADMIN, TECNICO)
+        }
+        if after["usuario"][me].rol == TRABAJADOR:
+            people |= {
+                row.id
+                for row in after["usuario"].values()
+                if row.cliente_empresarial_id == owner.cliente_empresarial_id
+                and row.rol == JEFE
+                and row.estado
+            }
+        assert {n.usuario_id for n in told} == people and len(told) == len(people)
+        assert {n.incidencia_id for n in told} == {incident}
+    else:
+        text, message = body["contenido"], content["id"]
+        incident = id if path.startswith("/incidents/") else None
+        conversation = (
+            after["incidencia"][id].conversacion_id if incident is not None else id
+        )
+    expected["conversacion"] = {conversation}
+    assert changed == expected
+    edited = _edited(
+        before["conversacion"][conversation], after["conversacion"][conversation]
+    )
+    assert set(edited) == {"fecha_actualizacion"}
+    _is_new(
+        after["mensaje"][message],
+        conversacion_id=conversation,
+        incidencia_id=incident,
+        remitente_usuario_id=me,
+        tipo="USUARIO",
+        contenido=text,
+        identificador_envio=UUID(body["identificador_envio"]),
     )
 
 

@@ -128,6 +128,31 @@ _ALL_USERS = (
     " FROM usuario u LEFT JOIN cliente_empresarial c ON c.id = u.cliente_empresarial_id"
     " WHERE u.rol = :rol"
 )
+_ALL["used_ruc"] = (
+    _ALL["ruc"] + " r WHERE EXISTS (SELECT FROM incidencia WHERE ruc_id = r.id)"
+)
+# Con su dueño, el rol de este y quién la atiende.
+_OF_PEOPLE = {
+    "conversation": "SELECT v.id, c.empresa_proveedora_id p, c.id c, u.id u, u.rol,"
+    " NULL tech FROM conversacion v JOIN usuario u ON u.id = v.usuario_id"
+    " JOIN cliente_empresarial c ON c.id = u.cliente_empresarial_id",
+    "incident": "SELECT i.id, i.empresa_proveedora_id p, i.cliente_empresarial_id c,"
+    " u.id u, u.rol, i.tecnico_responsable_id tech FROM incidencia i"
+    " JOIN usuario u ON u.id = i.usuario_afectado_id",
+    "notification": "SELECT id, usuario_id u FROM notificacion",
+}
+_OF_PEOPLE["own_conversation"] = _OF_PEOPLE["conversation"]
+
+
+def _beyond(row, target, actor, me, provider_id, client_id):
+    """Fuera del alcance de quien actúa, según 6.2, 7.1 y 11."""
+    if target in ("notification", "own_conversation") or actor.rol == TRABAJADOR:
+        return row.u != me
+    if row.p != provider_id:
+        return True
+    if actor.rol == JEFE:
+        return row.c != client_id or (row.u != me and row.rol != TRABAJADOR)
+    return actor.rol == TECNICO and row.tech != me
 
 
 @everyone
@@ -137,6 +162,19 @@ def test_what_is_out_of_reach_is_exactly_what_the_rules_say(world, db, actor):
     mine = None if actor.company is None else provider.companies[actor.company].client
     for operation, target in CASES:
         if target is None:
+            continue
+        if target in _OF_PEOPLE:
+            allowed = needs(actor.rol, operation, target) is not None
+            me = world.id_of(actor)
+            expected = [
+                row.id
+                for row in db.execute(text(_OF_PEOPLE[target]))
+                if not allowed
+                or _beyond(row, target, actor, me, provider.id, mine)
+            ]
+            found = world.out_of_reach(actor, operation, target)
+            assert found == sorted(expected), (operation, target)
+            assert len(found) >= 8
             continue
         query, values = _ALL.get(target, _ALL_USERS), {}
         if target not in _ALL:
@@ -174,7 +212,7 @@ def test_no_answer_contains_data_of_others(world, actor):
     for path in ("/auth/me", "/auth/sessions"):
         assert not [m for m in hidden if m in device.call("GET", path).text]
     # Comprueba que las marcas sí aparecen cuando corresponde.
-    assert seen == (set() if actor.rol == TRABAJADOR else visible_marks(actor))
+    assert seen == visible_marks(actor)
 
 
 def expected_lists(world, actor):
@@ -295,6 +333,28 @@ def test_each_administrator_sees_the_permissions_of_their_provider(world, db, la
     }
 
 
+@everyone
+def test_lists_of_conversations_incidents_and_notifications(world, db, actor):
+    """Contienen todo lo que esa persona alcanza, y el total no cuenta nada más."""
+    device, me = world.device(actor), world.id_of(actor)
+    provider = world.providers[actor.provider]
+    mine = None if actor.company is None else provider.companies[actor.company].client
+    lists = {"incident": "/incidents", "notification": "/notifications"}
+    if actor.rol != TECNICO:
+        lists["conversation"] = "/conversations"
+    for target, path in lists.items():
+        expected = sorted(
+            row.id
+            for row in db.execute(text(_OF_PEOPLE[target]))
+            if not _beyond(row, target, actor, me, provider.id, mine)
+        )
+        answer = device.call("GET", f"{path}?por_pagina=100").json()
+        assert sorted(e["id"] for e in answer["elementos"]) == expected, path
+        assert answer["total"] == len(expected) > 0
+    unread = device.call("GET", "/notifications/unread").json()
+    assert unread == {"no_leidas": 1}
+
+
 # --- Lo que cambia ---
 
 
@@ -335,6 +395,12 @@ def rows_of_company(db, client_id):
         " ORDER BY id",
         "usuario_direccion": "SELECT * FROM usuario_direccion"
         " WHERE cliente_empresarial_id = :id ORDER BY id",
+        "conversacion": "SELECT * FROM conversacion WHERE cliente_empresarial_id = :id"
+        " ORDER BY id",
+        "incidencia": "SELECT * FROM incidencia WHERE cliente_empresarial_id = :id"
+        " ORDER BY id",
+        "mensaje": "SELECT m.* FROM mensaje m JOIN conversacion v"
+        " ON v.id = m.conversacion_id WHERE v.cliente_empresarial_id = :id ORDER BY m.id",
     }
     return {k: db.execute(text(q), {"id": client_id}).all() for k, q in queries.items()}
 
@@ -392,6 +458,40 @@ def test_an_address_of_others_cannot_be_used(world, db, actor):
     assert everything(db) == before
 
 
+@pytest.mark.parametrize(
+    "actor", [a for a in ACTORS if a.rol in (JEFE, TRABAJADOR)], ids=str
+)
+def test_a_report_cannot_mention_a_ruc_or_a_person_of_others(world, db, actor):
+    device = world.device(actor)
+    own = world.companies_of(actor)[0]
+    operation = ("POST", "/incidents")
+    before = everything(db)
+
+    def send(**changes):
+        method, path, body = world.request(actor, operation, None)
+        return device.call(method, path, body | changes)
+
+    others = [c for p in world.providers.values() for c in p.companies if c is not own]
+    people = [id for c in others for id in (*c.actors.values(), *c.accounts.values())]
+    # Dentro de su empresa, tampoco otro jefe ni, para un trabajador, nadie más.
+    people.append(own.accounts[JEFE])
+    if actor.rol == TRABAJADOR:
+        people += [own.actors[JEFE], own.accounts[TRABAJADOR]]
+    for field, ids in (
+        ("ruc_id", [ruc for c in others for ruc in c.rucs]),
+        ("usuario_afectado_id", people),
+    ):
+        nobody = send(**{field: MISSING})
+        assert nobody.status_code in (403, 409)
+        for id in ids:
+            answer = send(**{field: id})
+            assert (answer.status_code, answer.content) == (
+                nobody.status_code,
+                nobody.content,
+            ), (field, id)
+    assert everything(db) == before
+
+
 @pytest.mark.parametrize("whose", ["otra proveedora", "otro cliente"])
 @those_who_manage
 def test_fields_added_by_hand_change_nothing(world, db, actor, whose):
@@ -427,7 +527,7 @@ def test_fields_added_by_hand_change_nothing(world, db, actor, whose):
         # perform() comprueba qué filas cambian, con qué valores y a quién pertenecen.
         perform(world, db, device, actor, case, company=company, added=fields)
         tried += 1
-    assert tried == {ADMIN: 36, TECNICO: 24, JEFE: 6}[actor.rol]
+    assert tried == {ADMIN: 41, TECNICO: 29, JEFE: 11}[actor.rol]
 
 
 # --- Sesiones ---

@@ -20,6 +20,7 @@ from access_matrix import (
     USED_EMAIL,
     Actor,
     needs,
+    permitted,
     reason,
 )
 from api_tools import Device, everything, update
@@ -41,15 +42,19 @@ def test_the_table_covers_every_endpoint(app):
         if not path.startswith("/auth/") and path not in ("/health", "/prueba")
     }
     assert found == set(ACCESS)
-    assert len(found) == 33
+    assert len(found) == 48
 
 
 def test_the_table_uses_every_permission_and_no_other():
     for rol, permissions in PERMISSIONS.items():
         used = {needs(rol, *case) for case in CASES} - {None, ALWAYS}
         assert used == permissions, rol
-    assert [len(p) for p in PERMISSIONS.values()] == [13, 3]
-    assert {needs(Rol.TRABAJADOR, *case) for case in CASES} == {None}
+    assert [len(p) for p in PERMISSIONS.values()] == [14, 3]
+    # El trabajador no tiene permisos configurables ni gestiona nada.
+    for (_, path), target in CASES:
+        if needs(Rol.TRABAJADOR, (_, path), target) is not None:
+            assert needs(Rol.TRABAJADOR, (_, path), target) == ALWAYS
+            assert path.split("/")[1] in ("conversations", "incidents", "notifications")
 
 
 def test_every_account_operation_is_decided_for_the_four_roles():
@@ -97,7 +102,7 @@ def person(rol, provider="A"):
 
 def check(world, db, device, actor, granted):
     """Funciona solo lo que la tabla permite con esos permisos, y nada más cambia."""
-    allowed = [case for case in CASES if needs(actor.rol, *case) in granted]
+    allowed = [case for case in CASES if permitted(actor.rol, case, granted)]
     before = everything(db)
     for operation, target in CASES:
         if (operation, target) not in allowed:
@@ -139,7 +144,8 @@ def test_without_one_permission(world, db, rol, permiso):
         # Sin él, los demás permisos del técnico no tienen efecto. Se aprobó con el plan
         # de la Fase 4 (sección 11.2); el documento maestro solo dice que hace falta
         # para ver.
-        granted = set()
+        # Atender incidencias no depende de «Consultar» (5.5, v3.16).
+        granted = {ALWAYS}
     check(world, db, device, actor, granted)
 
     # El mismo rol en la otra proveedora, y el otro rol en la misma, lo conservan.
@@ -187,7 +193,7 @@ def test_the_limits_of_a_role_are_not_configurable(world, db):
                 answer = device.call("PATCH", "/permissions", body)
                 assert reason(answer) == (400, "PERMISO_NO_CONFIGURABLE"), body
             refused += 1
-    assert refused == 64 - 16
+    assert refused == 68 - 17
     assert everything(db) == before
 
 

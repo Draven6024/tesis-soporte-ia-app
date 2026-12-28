@@ -29,6 +29,8 @@ class Permiso(StrEnum):
     CLIENTES_MODIFICAR = "CLIENTES_MODIFICAR"
     CLIENTES_CAMBIAR_ESTADO = "CLIENTES_CAMBIAR_ESTADO"
     RUC_REGISTRAR_MODIFICAR = "RUC_REGISTRAR_MODIFICAR"
+    # Además del anterior, para corregir el número de un RUC que ya tiene incidencias.
+    RUC_CORREGIR_CON_INCIDENCIAS = "RUC_CORREGIR_CON_INCIDENCIAS"
     RUC_CAMBIAR_ESTADO = "RUC_CAMBIAR_ESTADO"
     DIRECCIONES_REGISTRAR_MODIFICAR = "DIRECCIONES_REGISTRAR_MODIFICAR"
     DIRECCIONES_CAMBIAR_ESTADO = "DIRECCIONES_CAMBIAR_ESTADO"
@@ -52,9 +54,10 @@ ADMIN_ONLY = frozenset(
     }
 )
 
-# Lo que el administrador puede habilitar o no. Al crear una proveedora, todos quedan
-# habilitados. Lo que no figura aquí no se puede cambiar: ni los límites de un rol, ni
-# sus funciones básicas, ni nada del administrador, que tiene siempre todos.
+# Lo que el administrador puede habilitar o no. Al crear una proveedora quedan
+# habilitados, salvo DISABLED_BY_DEFAULT. Lo que no figura aquí no se puede cambiar: ni
+# los límites de un rol, ni sus funciones básicas, ni nada del administrador, que tiene
+# siempre todos.
 CONFIGURABLE: dict[Rol, frozenset[Permiso]] = {
     Rol.TECNICO: frozenset(Permiso) - ADMIN_ONLY,
     Rol.JEFE_MYPE: frozenset(
@@ -66,6 +69,8 @@ CONFIGURABLE: dict[Rol, frozenset[Permiso]] = {
     ),
     Rol.TRABAJADOR: frozenset(),
 }
+
+DISABLED_BY_DEFAULT = frozenset({Permiso.RUC_CORREGIR_CON_INCIDENCIAS})
 
 # Se ejercen sobre toda la proveedora. Los demás actúan sobre un cliente concreto.
 PROVIDER_WIDE = ADMIN_ONLY | {Permiso.CLIENTES_CONSULTAR, Permiso.CLIENTES_REGISTRAR}
@@ -221,6 +226,23 @@ def _is_granted(
     return needed <= set(session.scalars(query))
 
 
+def require_also(
+    session: Session,
+    access: Access,
+    permiso: Permiso,
+    limit_wait: Callable[[], None] | None = None,
+) -> None:
+    """Exige otro permiso además del general; si no, AccessDenied.
+
+    Con limit_wait, dentro de un cambio ya reservado: nadie puede retirarlo hasta que
+    termine. Sin ella solo se consulta, para no esperar en vano.
+    """
+    if limit_wait is not None:
+        limit_wait()
+    if not _is_granted(session, access, permiso, lock=limit_wait is not None):
+        raise AccessDenied
+
+
 def _can_reach_client(session: Session, access: Access, client_id: int) -> bool:
     if access.cliente_empresarial_id is not None:
         return client_id == access.cliente_empresarial_id
@@ -322,14 +344,43 @@ def lock_for_change(
     return access, client
 
 
+def lock_for_attention(
+    session: Session, usuario_id: int, client_id: int, limit_wait: Callable[[], None]
+) -> tuple[Access, bool]:
+    """Reserva lo necesario para trabajar con las incidencias de un cliente.
+
+    Mismo orden que lock_for_change, pero el cliente queda compartido: sus usuarios no se
+    esperan entre sí. No comprueba permisos: atender es una función básica. Devuelve
+    también si el cliente está activo; lo que alcanza cada persona lo decide quien llama.
+    """
+    provider_id = active_user(session, usuario_id).empresa_proveedora_id
+    limit_wait()
+    _lock_active_provider(session, provider_id)
+    limit_wait()
+    active = session.scalar(
+        select(ClienteEmpresarial.estado)
+        .where(
+            ClienteEmpresarial.id == client_id,
+            ClienteEmpresarial.empresa_proveedora_id == provider_id,
+        )
+        .with_for_update(read=True)
+    )
+    limit_wait()
+    # Se lee otra vez: pudo cambiar mientras se esperaba.
+    access = active_user(session, usuario_id, lock=True)
+    if access.empresa_proveedora_id != provider_id or active is None:
+        raise AccessDenied
+    return access, active
+
+
 def create_default_permissions(session: Session, empresa_proveedora_id: int) -> None:
-    """Crea los permisos de una proveedora nueva, todos habilitados."""
+    """Crea los permisos de una proveedora nueva, con su valor inicial."""
     session.add_all(
         PermisoRol(
             empresa_proveedora_id=empresa_proveedora_id,
             rol=rol,
             permiso=permiso,
-            habilitado=True,
+            habilitado=permiso not in DISABLED_BY_DEFAULT,
         )
         for rol, permisos in CONFIGURABLE.items()
         for permiso in sorted(permisos)

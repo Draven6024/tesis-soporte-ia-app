@@ -10,6 +10,7 @@ from api_tools import (
     RUC_1,
     RUC_2,
     RUC_3,
+    acting_as,
     allow_only,
     code,
     deactivate,
@@ -18,6 +19,7 @@ from api_tools import (
     refused,
     update,
 )
+from incident_tools import reported
 from integrity_tools import (
     RUC_A,
     RUC_X,
@@ -281,6 +283,118 @@ def test_a_corrected_number_is_recorded_with_the_statement(connect, org, db):
         "valor_nuevo": RUC_2,
         "declaracion_responsable": organizations.CORRECTION_STATEMENT,
     }
+
+
+WITH_HISTORY = "RUC_CORREGIR_CON_INCIDENCIAS"
+
+
+@pytest.fixture
+def used_ruc(connect, org):
+    """El RUC de org, con una incidencia registrada."""
+    reported(connect(MOVIL, email(TRABAJADOR)), org["ruc"])
+    return org["ruc"]
+
+
+def test_a_technician_needs_another_permission_if_there_are_incidents(
+    connect, org, db, used_ruc
+):
+    """Empieza deshabilitado, y no sustituye a los otros dos (M8)."""
+    device = connect(MOVIL, email(TECNICO))
+    path = f"/rucs/{used_ruc}"
+    everyday = ["CLIENTES_CONSULTAR", "RUC_REGISTRAR_MODIFICAR"]
+    before = everything(db)
+    assert code(device.call("PATCH", path, CORRECTION)) == (403, "SIN_AUTORIZACION")
+    assert everything(db) == before
+    for granted in (everyday, [WITH_HISTORY, everyday[0]], [WITH_HISTORY, everyday[1]]):
+        allow_only(db, *granted)
+        before = everything(db)
+        answer = device.call("PATCH", path, CORRECTION)
+        assert code(answer) == (403, "SIN_AUTORIZACION"), granted
+        assert everything(db) == before
+
+    # Lo demás del RUC, y los que no tienen incidencias, siguen las reglas de siempre.
+    allow_only(db, *everyday)
+    assert device.call("PATCH", path, {"razon_social": "Sol"}).status_code == 200
+    unused = f"/rucs/{org['other_ruc']}"
+    other = CORRECTION | {"numero_ruc": RUC_1}
+    assert device.call("PATCH", unused, other).status_code == 200
+
+    allow_only(db, *everyday, WITH_HISTORY)
+    before = everything(db)
+    answer = device.call("PATCH", path, CORRECTION)
+    assert (answer.status_code, answer.json()["numero_ruc"]) == (200, RUC_2)
+    after = everything(db)
+    # Ni los mensajes, ni la incidencia, ni su historial cambian.
+    changed = {table for table in after if after[table] != before[table]}
+    assert changed == {"ruc", "registro_actividad"}
+    record = records(db)[-1]
+    assert record.usuario_id == org[TECNICO]
+    assert record.detalle == {
+        "valor_anterior": RUC_X,
+        "valor_nuevo": RUC_2,
+        "declaracion_responsable": organizations.CORRECTION_STATEMENT,
+        "tenia_incidencias": True,
+    }
+
+
+def test_without_that_permission_nobody_waits_for_a_busy_client(
+    connect, org, db, migrated_engine, used_ruc
+):
+    """Se rechaza antes de ocupar al cliente, y no con un «inténtalo de nuevo»."""
+    device = connect(MOVIL, email(TECNICO))
+    before = everything(db)
+    db.rollback()
+    with Session(migrated_engine) as holder:
+        holder.execute(
+            text("SELECT 1 FROM cliente_empresarial WHERE id = :id FOR UPDATE"),
+            {"id": org["client"]},
+        )
+        answer = device.call("PATCH", f"/rucs/{used_ruc}", CORRECTION)
+    assert code(answer) == (403, "SIN_AUTORIZACION")
+    assert everything(db) == before
+
+
+def test_the_permission_is_checked_again_after_waiting(
+    org, db, migrated_engine, patient, used_ruc
+):
+    """Lo tenía al empezar, y se le retira mientras espera."""
+    everyday = ["CLIENTES_CONSULTAR", "RUC_REGISTRAR_MODIFICAR"]
+    allow_only(db, *everyday, WITH_HISTORY)
+    actor = acting_as(migrated_engine, org[TECNICO])
+    before = everything(db)["ruc"]
+    db.rollback()
+    (result,) = at_the_same_time(
+        migrated_engine,
+        lambda s: s.execute(
+            text("SELECT 1 FROM cliente_empresarial WHERE id = :id FOR UPDATE"),
+            {"id": org["client"]},
+        ),
+        refused(
+            lambda s: organizations.change_ruc(
+                s, actor, used_ruc, numero_ruc=RUC_2, confirma_correccion=True
+            )
+        ),
+        meanwhile=lambda: allow_only(db, *everyday),
+    )
+    assert result is AccessDenied
+    assert everything(db)["ruc"] == before
+
+
+def test_the_other_rules_also_apply_with_incidents(admin, org, db, used_ruc):
+    """El administrador no necesita el permiso, pero sí cumplir lo demás."""
+    path = f"/rucs/{used_ruc}"
+    assert code(admin.call("PATCH", path, {"numero_ruc": RUC_2})) == (
+        400,
+        "CORRECCION_SIN_CONFIRMAR",
+    )
+    taken = CORRECTION | {"numero_ruc": RUC_3}
+    assert code(admin.call("PATCH", path, taken)) == (409, "RUC_DUPLICADO")
+    for table, id in (("ruc", used_ruc), ("cliente_empresarial", org["client"])):
+        deactivate(db, table, id)
+        refused = admin.call("PATCH", path, CORRECTION)
+        assert code(refused) == (409, "REGISTRO_INACTIVO"), table
+        update(db, f"UPDATE {table} SET estado = true WHERE id = :id", id=id)
+    assert admin.call("PATCH", path, CORRECTION).status_code == 200
 
 
 @pytest.mark.parametrize("sent", [{}, {"confirma_correccion": False}])
@@ -587,7 +701,10 @@ def test_a_permission_removed_while_waiting_is_respected(
     assert result is AccessDenied
     assert db.get_one(ClienteEmpresarial, org["client"]).nombre == "Bodega Sol"
     disabled = select(PermisoRol.permiso).where(~PermisoRol.habilitado)
-    assert db.scalars(disabled).all() == [Permiso.CLIENTES_MODIFICAR]
+    assert set(db.scalars(disabled)) == {
+        Permiso.CLIENTES_MODIFICAR,
+        Permiso.RUC_CORREGIR_CON_INCIDENCIAS,  # Así empieza siempre.
+    }
 
 
 def test_the_previous_number_is_the_real_one(
