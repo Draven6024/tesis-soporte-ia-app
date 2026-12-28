@@ -608,6 +608,8 @@ def test_the_client_never_receives_internal_data(device, db, org, attended):
         "fecha_limite_confirmacion",
         "fecha_cierre",
         "motivo_cierre",
+        "puede_reabrirse",
+        "segundos_para_confirmar",
         "estado",
     }
     internal = {

@@ -2,9 +2,10 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
+from time import monotonic
 from uuid import UUID
 
-from sqlalchemy import Select, and_, exists, func, select
+from sqlalchemy import ColumnElement, Select, and_, exists, false, func, or_, select, true
 from sqlalchemy.orm import Session, aliased
 
 from app.models import (
@@ -14,15 +15,14 @@ from app.models import (
     Incidencia,
     Rol,
     Ruc,
-    SolicitudAtencion,
     Usuario,
     UsuarioDireccion,
 )
 from app.models.incidents import EstadoIncidencia, OrigenSolicitud
+from app.services import changes
 from app.services.cases import (
     STAFF,
     Case,
-    Evento,
     conversations_of,
     find_incident,
     incidents_of,
@@ -30,10 +30,18 @@ from app.services.cases import (
     open_incident,
 )
 from app.services.changes import DuplicateMessage, InactiveRecord
+from app.services.deadlines import (
+    MOST_AT_ONCE,
+    process_deadlines,
+    request_attention,
+    require_on_time,
+)
 from app.services.fields import unify
+from app.services.history import Evento
 from app.services.messages import add_message, is_description, sent_before
-from app.services.notifications import Aviso, managers_of, notify, support_team
+from app.services.notifications import Aviso, managers_of, notify
 from app.services.permissions import Access, AccessDenied, active_user
+from app.services.reservations import limited
 from app.services.sessions import CurrentSession
 
 # Título provisional: el comienzo de la descripción.
@@ -77,8 +85,16 @@ class IncidentView:
     responsable: Usuario | None
     # Quien la consulta es personal de soporte: ve también los datos internos.
     para_soporte: bool
-    # Por ahora es de solo lectura: su RUC o su empresa están inactivos.
-    suspendida: bool
+    # Su RUC y su empresa están activos.
+    activa: bool
+
+    @property
+    def suspendida(self) -> bool:
+        """Por ahora es de solo lectura. Una cerrada no se suspende."""
+        row = self.incidencia
+        return row.estado != EstadoIncidencia.CERRADA and not (
+            self.activa and row.fecha_suspension is None
+        )
 
 
 # --- Consultar ---
@@ -143,8 +159,7 @@ def _views(session: Session, access: Access, query: Select) -> list[IncidentView
         IncidentView(
             *row,
             para_soporte=access.rol in STAFF,
-            suspendida=row[0].estado != EstadoIncidencia.CERRADA
-            and not (active and row[3].estado and row[0].fecha_suspension is None),
+            activa=active and row[3].estado,
         )
         for *row, active in rows
     ]
@@ -156,6 +171,71 @@ def view_of(case: Case, incident: Incidencia) -> IncidentView:
     query = select(Incidencia).where(Incidencia.id == incident.id)
     (view,) = _views(case.session, case.access, query)
     return view
+
+
+def matching(
+    access: Access, de: DeQuien, ruc_id: int | None, cliente_id: int | None
+) -> ColumnElement[bool]:
+    """Las que puede leer y cumplen esos filtros. Que venza un plazo no los cambia."""
+    conditions = [
+        incidents_of(access),
+        *_whose(access, de, Incidencia.usuario_afectado_id),
+    ]
+    if ruc_id is not None:
+        conditions.append(Incidencia.ruc_id == ruc_id)
+    if cliente_id is not None:
+        conditions.append(Incidencia.cliente_empresarial_id == cliente_id)
+    return and_(*conditions)
+
+
+def _in_states(estados: list[EstadoIncidencia]) -> ColumnElement[bool]:
+    """Vacío: todos."""
+    return Incidencia.estado.in_(estados) if estados else true()
+
+
+def changes_the_page(
+    access: Access,
+    reading: ColumnElement[bool],
+    estados: list[EstadoIncidencia],
+    *,
+    limit: int,
+    offset: int,
+) -> ColumnElement[bool]:
+    """Las de reading que, al vencer su plazo, cambiarían esa página del listado.
+
+    Si entran o salen de lo pedido, cambian también el total y las demás páginas. Si
+    siguen dentro con otro estado, solo importan las que se muestran.
+    """
+    asked = set(estados or EstadoIncidencia)
+    shown = (
+        select(Incidencia.id)
+        .where(reading, _in_states(estados))
+        .order_by(Incidencia.id.desc())
+        .limit(limit)
+        .offset(offset)
+        .correlate(None)
+    )
+    # Cada plazo, con el estado que deja y el que pone.
+    deadlines = [
+        (
+            Incidencia.fecha_limite_confirmacion,
+            EstadoIncidencia.RESUELTA in asked,
+            EstadoIncidencia.CERRADA in asked,
+        ),
+        (
+            Incidencia.fecha_limite_respuesta,
+            EstadoIncidencia.EN_ATENCION in asked,
+            # El técnico deja de ser su responsable: ya no la ve en ningún estado.
+            EstadoIncidencia.ABIERTA in asked and access.rol is not Rol.TECNICO,
+        ),
+    ]
+    affected = []
+    for deadline, before, after in deadlines:
+        if before and after:
+            affected.append(and_(deadline.is_not(None), Incidencia.id.in_(shown)))
+        elif before or after:
+            affected.append(deadline.is_not(None))
+    return and_(reading, or_(false(), *affected))
 
 
 def list_incidents(
@@ -171,16 +251,7 @@ def list_incidents(
 ) -> tuple[list[IncidentView], int]:
     """Las que puede leer, de la más reciente a la más antigua."""
     access = active_user(session, usuario_id)
-    conditions = [
-        incidents_of(access),
-        *_whose(access, de, Incidencia.usuario_afectado_id),
-    ]
-    if estados:
-        conditions.append(Incidencia.estado.in_(estados))
-    if ruc_id is not None:
-        conditions.append(Incidencia.ruc_id == ruc_id)
-    if cliente_id is not None:
-        conditions.append(Incidencia.cliente_empresarial_id == cliente_id)
+    conditions = [matching(access, de, ruc_id, cliente_id), _in_states(estados)]
     total = session.scalar(select(func.count(Incidencia.id)).where(*conditions))
     query = (
         select(Incidencia)
@@ -297,16 +368,61 @@ def report_incident(
     """Registra un problema propio o, si es jefe, de uno de sus trabajadores.
 
     La descripción queda íntegra como primer mensaje. Se crea también la solicitud de
-    atención, que la lleva a la bandeja. Repetir el mismo envío no crea otra.
+    atención, que la lleva a la bandeja. Repetir el mismo envío no crea otra: también
+    sirve si se corta la conexión al confirmar y no se sabe si se guardó.
     """
+    # Uno solo para todas las esperas: conexiones, consultas, plazos vencidos y reserva.
+    # La confirmación que ya empezó puede terminar después.
+    until = monotonic() + changes.CHANGE_WAIT
+    with limited(session, until):
+        return _report(
+            session,
+            actor,
+            ruc_id,
+            descripcion,
+            identificador_envio,
+            usuario_afectado_id,
+            confirma_nueva,
+            until,
+        )
+
+
+def _report(
+    session: Session,
+    actor: CurrentSession,
+    ruc_id: int,
+    descripcion: str,
+    identificador_envio: UUID,
+    usuario_afectado_id: int | None,
+    confirma_nueva: bool,
+    until: float,
+) -> IncidentView:
     access = active_user(session, actor.access.usuario_id)
     found = _conversation_to_report(session, access, usuario_afectado_id)
     conversation_id = found.id
     # Antes de esperar, para que un RUC ajeno no ocupe la conversación.
     if not _is_ruc_of(session, found.cliente_empresarial_id, ruc_id):
         raise RucNotAvailable
-    with open_conversation(session, actor, conversation_id) as case:
+    sent = sent_before(session, access.usuario_id, identificador_envio)
+    repeated_id = sent and sent.incidencia_id
+    session.rollback()
+    same_problem = and_(
+        Incidencia.conversacion_id == conversation_id, Incidencia.ruc_id == ruc_id
+    )
+    # Lo que se cerró al vencer no es un duplicado. Quedarse sin respuesta no la cierra.
+    may_close = and_(same_problem, Incidencia.fecha_limite_confirmacion.is_not(None))
+    if repeated_id is not None:
+        # Se responde con esa incidencia y su estado: importan sus dos plazos.
+        expiring = and_(same_problem, Incidencia.id == repeated_id)
+    else:
+        expiring = None if confirma_nueva else may_close
+    if expiring is not None:
+        # Se guardan aparte: corresponden aunque después haya que repetir el reporte.
+        process_deadlines(session, expiring, limit=MOST_AT_ONCE, until=until)
+    with open_conversation(session, actor, conversation_id, until=until) as case:
         if (repeated := _reported_before(case, ruc_id, descripcion, identificador_envio)):
+            same = Incidencia.id == repeated.id
+            require_on_time(session, same, case.now)
             return view_of(case, repeated)
 
         conversation = case.conversation
@@ -320,6 +436,7 @@ def report_incident(
         ):
             raise RucNotAvailable
         if not confirma_nueva:
+            require_on_time(session, may_close, case.now)
             _refuse_possible_duplicates(session, affected_id, ruc_id)
 
         access = case.access
@@ -351,7 +468,9 @@ def report_incident(
                 managers_of(conversation.cliente_empresarial_id),
                 incidencia_id=incident.id,
             )
-        request_attention(case, incident, OrigenSolicitud.REPORTE)
+        request_attention(
+            session, incident, OrigenSolicitud.REPORTE, access.usuario_id
+        )
         return view_of(case, incident)
 
 
@@ -359,7 +478,7 @@ def _reported_before(
     case: Case, ruc_id: int, descripcion: str, identificador_envio: UUID
 ) -> Incidencia | None:
     """La incidencia que ya creó ese mismo envío. Si era para otra cosa, lo rechaza."""
-    message = sent_before(case, identificador_envio)
+    message = sent_before(case.session, case.access.usuario_id, identificador_envio)
     if message is None:
         return None
     if (
@@ -388,27 +507,6 @@ def _refuse_possible_duplicates(session: Session, affected_id: int, ruc_id: int)
         # Fuera de la sesión, para poder mostrarlas después de deshacer el cambio.
         session.expunge_all()
         raise PossibleDuplicates(list(found))
-
-
-def request_attention(case: Case, incident: Incidencia, origen: OrigenSolicitud) -> None:
-    """Pide un técnico: deja la incidencia en la bandeja y avisa al equipo de soporte."""
-    # La que devuelve el sistema no tiene solicitante.
-    author = None if origen is OrigenSolicitud.DEVOLUCION else case.access.usuario_id
-    case.session.add(
-        SolicitudAtencion(
-            incidencia_id=incident.id,
-            empresa_proveedora_id=incident.empresa_proveedora_id,
-            solicitada_por_usuario_id=author,
-            origen=origen,
-        )
-    )
-    case.note(Evento.ATENCION_SOLICITADA, incident, origen=origen)
-    notify(
-        case.session,
-        Aviso.INCIDENCIA_EN_BANDEJA,
-        support_team(incident.empresa_proveedora_id),
-        incidencia_id=incident.id,
-    )
 
 
 # --- Corregir ---

@@ -52,6 +52,7 @@ from app.services.organizations import (
 from app.services.permissions import AccessDenied, PermissionNotConfigurable
 from app.services.recovery import InvalidLink, TooManyLinks
 from app.services.reservations import AccountBusy
+from app.services.resolution import AnswerFirst, CannotReopen, NotResolved
 from app.services.sessions import (
     CloseCurrentSession,
     InvalidSession,
@@ -103,6 +104,9 @@ _REJECTIONS: dict[type[Exception], tuple[int, str]] = {
     NotInAttention: (409, "INCIDENCIA_SIN_ATENDER"),
     AwaitingConfirmation: (409, "INCIDENCIA_POR_CONFIRMAR"),
     NotAvailable: (409, "INCIDENCIA_NO_DISPONIBLE"),
+    NotResolved: (409, "INCIDENCIA_SIN_RESOLVER"),
+    AnswerFirst: (409, "RESPUESTA_PENDIENTE"),
+    CannotReopen: (409, "INCIDENCIA_NO_REABRIBLE"),
     TechnicianNotAvailable: (409, "TECNICO_NO_DISPONIBLE"),
     PendingTransfer: (409, "DERIVACION_PENDIENTE"),
     NoLongerPending: (409, "YA_NO_PENDIENTE"),

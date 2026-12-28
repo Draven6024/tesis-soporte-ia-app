@@ -4,8 +4,11 @@ Una sesión cerrada durante la espera no guarda nada, y lo ajeno responde igual 
 inexistente aunque esté ocupado.
 """
 
+from datetime import UTC, datetime
+
 import pytest
 from api_tools import MOVIL, code, deactivate, everything, update
+from attention_effects import close_unconfirmed
 from incident_tools import (
     CASE_WRITES,
     PROBLEM,
@@ -15,6 +18,7 @@ from incident_tools import (
     give,
     offer,
     reported,
+    row,
     rows,
 )
 from integrity_tools import email, insert
@@ -26,6 +30,8 @@ from app.models import Rol
 from app.services import changes
 
 ADMIN, TECNICO, JEFE, TRABAJADOR = Rol
+# Una solución de ahora mismo, para responder a ella.
+SOLVED = {"fecha_resolucion": datetime.now(UTC).isoformat()}
 BUSY = [
     "empresa_proveedora",
     "cliente_empresarial",
@@ -51,6 +57,18 @@ def ready_for(db, path, id, org):
     step = path.removeprefix("/incidents/{id}/")
     if step in ("accept", "attention-request") or step.startswith("assignment"):
         back_to_tray(db, id, requested=step != "attention-request")
+    if step in ("confirm", "continue"):
+        update(
+            db,
+            "UPDATE incidencia SET estado = 'RESUELTA', fecha_resolucion = :now,"
+            " fecha_creacion = LEAST(fecha_creacion, :now),"
+            " fecha_limite_confirmacion = CAST(:now AS timestamptz)"
+            " + interval '48 hours' WHERE id = :id",
+            id=id,
+            now=SOLVED["fecha_resolucion"],
+        )
+    if step == "reopen":
+        close_unconfirmed(db, id)
     common = {"incidencia_id": id, "empresa_proveedora_id": org["id"]}
     db.rollback()
     if step in ("assignment/cancel", "assignment/reject"):
@@ -127,14 +145,19 @@ def body_for(operation, org):
         "/conversations/{id}/messages": envelope(contenido="Hola"),
         "/incidents/{id}/assignment": {"tecnico_id": org[TECNICO]},
         "/incidents/{id}/transfer": {"tecnico_id": org["second"], "motivo": "Red"},
+        "/incidents/{id}/resolve": envelope(),
+        "/incidents/{id}/confirm": {"calificacion": 4} | SOLVED,
+        "/incidents/{id}/continue": SOLVED,
         "/incidents/{id}/interventions": {"descripcion": "Llamada"},
         "/incidents/{id}/priority": {"prioridad": "ALTA", "motivo": "Urge"},
     }.get(operation[1])
 
 
 def late_answer(db, path, id):
-    """Para responder a una reserva o una derivación, hay que decir a cuál."""
+    """Para responder a una reserva, una derivación o un cierre, hay que decir a cuál."""
     step = path.removeprefix("/incidents/{id}/")
+    if step == "reopen":
+        return {"fecha_cierre": row(db, "incidencia", id).fecha_cierre.isoformat()}
     return offer(db, id, step) if "/" in step and path != step else None
 
 
@@ -176,7 +199,7 @@ def test_nothing_is_saved_if_the_session_closes_while_waiting(
 
 # Lo que cada rol no puede hacer con una incidencia que sí puede leer. La atiende el
 # técnico y nadie se la ha reservado ni derivado.
-OLD_OFFER = {"oferta_id": MISSING}
+OLD_ANSWER = {"oferta_id": MISSING, "fecha_cierre": "2026-01-01T00:00:00Z"}
 FOR_CLIENTS = {"attention-request", "confirm", "continue", "reopen"}
 ANSWERS = {"/incidents/{id}/" + s for s in ("assignment/reject", "transfer/accept")}
 ANSWERS |= {"/incidents/{id}/transfer/reject"}
@@ -384,7 +407,7 @@ def test_what_is_out_of_reach_looks_missing_even_if_it_is_busy(
             if "{id}" not in path:
                 continue
             kind = path.split("/")[1]
-            body = body_for(operation, org) or OLD_OFFER
+            body = body_for(operation, org) or OLD_ANSWER
             url = path.replace("{id}", "{}").format
             missing = device.call(method, url(MISSING), body)
             assert code(missing) == (403, "SIN_AUTORIZACION")

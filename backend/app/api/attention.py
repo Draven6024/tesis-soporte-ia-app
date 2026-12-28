@@ -19,7 +19,15 @@ from app.api.incidents import (
     incident_response,
 )
 from app.api.pages import CurrentPage, Page, RecordId, clean, page_of
-from app.api.security import CurrentUser, DatabaseSession, SnapshotSession
+from app.api.security import (
+    CurrentUser,
+    DatabaseSession,
+    IncidentDataSnapshot,
+    IncidentSnapshot,
+    OffersSnapshot,
+    SnapshotSession,
+    TraySnapshot,
+)
 from app.models import DerivacionIncidencia, Incidencia, Rol
 from app.models.incidents import (
     EstadoAsignacion,
@@ -132,7 +140,7 @@ class AffectedPerson(PersonResponse):
 
 @router.get("/attention/tray")
 def list_tray(
-    current: CurrentUser, session: SnapshotSession, page: CurrentPage
+    current: CurrentUser, session: TraySnapshot, page: CurrentPage
 ) -> Page[WaitingIncident]:
     """La bandeja común de la proveedora. Primero, lo que lleva más tiempo."""
     rows, total = service.list_tray(
@@ -144,7 +152,7 @@ def list_tray(
 
 @router.get("/attention/pending")
 def list_pending(
-    current: CurrentUser, session: SnapshotSession, page: CurrentPage
+    current: CurrentUser, session: OffersSnapshot, page: CurrentPage
 ) -> Page[PendingAnswer]:
     """Reservas y derivaciones que esperan mi respuesta."""
     rows, total = service.list_pending_for(
@@ -276,7 +284,7 @@ def change_priority(
 
 @router.get("/incidents/{id}/affected-person")
 def get_affected_person(
-    id: RecordId, current: CurrentUser, session: SnapshotSession
+    id: RecordId, current: CurrentUser, session: IncidentDataSnapshot
 ) -> AffectedPerson:
     """El panel lateral del técnico: datos de la persona y sus direcciones."""
     found = service.get_affected_person(session, current.access.usuario_id, id)
@@ -302,7 +310,7 @@ def get_affected_person(
 
 @router.get("/incidents/{id}/assignments")
 def get_attention_history(
-    id: RecordId, current: CurrentUser, session: SnapshotSession
+    id: RecordId, current: CurrentUser, session: IncidentSnapshot
 ) -> AttentionHistory:
     """Responsables, reservas y derivaciones, en orden. El cliente no los ve."""
 

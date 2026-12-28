@@ -5,6 +5,7 @@ personales. Cada persona solo alcanza los suyos.
 """
 
 from collections.abc import Collection, Iterable
+from datetime import datetime
 from enum import StrEnum
 
 from sqlalchemy import Select, func, select, update
@@ -38,6 +39,15 @@ class Aviso(StrEnum):
     DERIVACION_ACEPTADA = "DERIVACION_ACEPTADA"
     DERIVACION_RECHAZADA = "DERIVACION_RECHAZADA"
     DERIVACION_CANCELADA = "DERIVACION_CANCELADA"
+    # Hay una solución por confirmar: a la persona afectada y a quien la reportó.
+    INCIDENCIA_RESUELTA = "INCIDENCIA_RESUELTA"
+    # Respuestas del cliente: al responsable.
+    INCIDENCIA_CONFIRMADA = "INCIDENCIA_CONFIRMADA"
+    PROBLEMA_CONTINUA = "PROBLEMA_CONTINUA"
+    # Empieza el plazo de 2 horas.
+    INCIDENCIA_REABIERTA = "INCIDENCIA_REABIERTA"
+    # Pasaron 48 horas: a los tres.
+    INCIDENCIA_CERRADA_SIN_CONFIRMAR = "INCIDENCIA_CERRADA_SIN_CONFIRMAR"
 
 
 # --- Crear ---
@@ -67,13 +77,22 @@ def notify(
     *,
     incidencia_id: int | None = None,
     ruc_id: int | None = None,
-    except_for: Collection[int] = (),
+    except_for: Collection[int | None] = (),
+    when: datetime | None = None,
 ) -> None:
-    """Añade un aviso para cada persona, salvo las indicadas en except_for."""
+    """Añade un aviso para cada persona, salvo las indicadas en except_for.
+
+    when es su hora, si un plazo cuenta desde ella. Por defecto, la de PostgreSQL.
+    """
+    date = {} if when is None else {"fecha_creacion": when}
     ids = session.scalars(people) if isinstance(people, Select) else people
     session.add_all(
         Notificacion(
-            usuario_id=id, tipo=tipo, incidencia_id=incidencia_id, ruc_id=ruc_id
+            usuario_id=id,
+            tipo=tipo,
+            incidencia_id=incidencia_id,
+            ruc_id=ruc_id,
+            **date,
         )
         for id in sorted(set(ids).difference(except_for))
     )

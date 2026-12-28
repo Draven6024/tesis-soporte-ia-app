@@ -27,6 +27,10 @@ CASE_WRITES = {
     ("POST", "/incidents/{id}/transfer/cancel"): Rol.ADMINISTRADOR_SOPORTE,
     ("POST", "/incidents/{id}/interventions"): Rol.TECNICO,
     ("PUT", "/incidents/{id}/priority"): Rol.TECNICO,
+    ("POST", "/incidents/{id}/resolve"): Rol.TECNICO,
+    ("POST", "/incidents/{id}/confirm"): Rol.JEFE_MYPE,
+    ("POST", "/incidents/{id}/continue"): Rol.JEFE_MYPE,
+    ("POST", "/incidents/{id}/reopen"): Rol.JEFE_MYPE,
     ("POST", "/notifications/read"): Rol.ADMINISTRADOR_SOPORTE,
     ("POST", "/notifications/{id}/read"): Rol.ADMINISTRADOR_SOPORTE,
 }
@@ -71,6 +75,23 @@ def rows(db, table, **filters):
     condition = " AND ".join(f"{name} = :{name}" for name in filters) or "true"
     query = text(f"SELECT * FROM {table} WHERE {condition} ORDER BY id")
     return db.execute(query, filters).all()
+
+
+def check_finished(db, assignment, motivo, when):
+    """Terminó por ese motivo y a esa hora exacta, y ya no hay otro responsable.
+
+    assignment es la fila tal como estaba antes, vigente. Lo demás no cambia: a quién, por
+    qué vía y desde cuándo.
+    """
+    saved = row(db, "asignacion_incidencia", assignment.id)
+    assert assignment.estado == "VIGENTE"
+    assert saved._asdict() == assignment._asdict() | {
+        "estado": "FINALIZADA",
+        "motivo_fin": motivo,
+        "fecha_fin": when,
+    }
+    others = rows(db, "asignacion_incidencia", incidencia_id=assignment.incidencia_id)
+    assert not [a for a in others if a.estado in ("PENDIENTE", "VIGENTE")]
 
 
 def notices(db, incident_id):
@@ -132,3 +153,56 @@ def add_person(db, rol, *, mail, **owner):
         insert(connection, "conversacion", usuario_id=id, **owner)
     db.commit()
     return id
+
+
+def fill(db, org, kind, count, limit="interval '1 hour'", *, assigned=False):
+    """Crea muchas incidencias del trabajador de esa empresa.
+
+    limit es su plazo respecto de ahora. Las vencidas tienen también la asignación de su
+    técnico, que se termina al aplicar el plazo; con assigned, todas las no cerradas.
+    """
+    db.rollback()
+    # Resueltas hace 48 horas menos lo que les queda; reabiertas, hace 2 horas menos.
+    values = {
+        "RESUELTA": "'RESUELTA', false, t - interval '48 hours', t, NULL, NULL, NULL",
+        "REABIERTA": "'EN_ATENCION', true, NULL, NULL, t, NULL, NULL",
+        "CERRADA": "'CERRADA', false, t - interval '50 hours', NULL, NULL,"
+        " t - interval '49 hours', 'CONFIRMADA'",
+    }[kind]
+    db.execute(
+        text(
+            "INSERT INTO incidencia (empresa_proveedora_id, cliente_empresarial_id,"
+            " conversacion_id, ruc_id, usuario_afectado_id, creado_por_usuario_id,"
+            " tecnico_responsable_id, titulo, fecha_creacion, estado,"
+            " espera_respuesta, fecha_resolucion, fecha_limite_confirmacion,"
+            " fecha_limite_respuesta, fecha_cierre, motivo_cierre)"
+            " SELECT :provider, :client, :conversation, :ruc, :worker, :worker,"
+            f" :technician, 'Problema', t - interval '60 hours', {values}"
+            f" FROM (SELECT now() + {limit} + n * interval '1 millisecond' AS t"
+            " FROM generate_series(1, :count) n) dates"
+        ),
+        {
+            "provider": org["id"],
+            "client": org["client"],
+            "conversation": conversation_of(db, org[Rol.TRABAJADOR]),
+            "ruc": org["ruc"],
+            "worker": org[Rol.TRABAJADOR],
+            "technician": org[Rol.TECNICO],
+            "count": count,
+        },
+    )
+    db.execute(
+        text(
+            "INSERT INTO asignacion_incidencia (incidencia_id,"
+            " empresa_proveedora_id, tecnico_usuario_id, origen, estado,"
+            " fecha_creacion, fecha_inicio)"
+            " SELECT id, empresa_proveedora_id, tecnico_responsable_id, 'BANDEJA',"
+            " 'VIGENTE', fecha_creacion, fecha_creacion FROM incidencia i"
+            " WHERE estado <> 'CERRADA' AND (:all"
+            " OR least(fecha_limite_confirmacion, fecha_limite_respuesta) < now())"
+            " AND NOT EXISTS (SELECT FROM asignacion_incidencia"
+            " WHERE incidencia_id = i.id)"
+        ),
+        {"all": assigned},
+    )
+    db.commit()

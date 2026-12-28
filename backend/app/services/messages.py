@@ -81,11 +81,13 @@ def list_incident_messages(
 # --- Enviar ---
 
 
-def sent_before(case: Case, identificador_envio: UUID) -> Mensaje | None:
+def sent_before(
+    session: Session, usuario_id: int, identificador_envio: UUID
+) -> Mensaje | None:
     """El mensaje que esa persona ya envió con ese identificador, si existe."""
-    return case.session.scalar(
+    return session.scalar(
         select(Mensaje).filter_by(
-            remitente_usuario_id=case.access.usuario_id,
+            remitente_usuario_id=usuario_id,
             identificador_envio=identificador_envio,
         )
     )
@@ -141,7 +143,7 @@ def _view(case: Case, message: Mensaje) -> MessageView:
 def _repeated(case: Case, contenido: str, identificador_envio: UUID) -> Mensaje | None:
     """Si es el mismo envío, el mensaje que ya se guardó. Si es otro, lo rechaza."""
     incident_id = case.incident.id if case.incident else None
-    message = sent_before(case, identificador_envio)
+    message = sent_before(case.session, case.access.usuario_id, identificador_envio)
     if message is None:
         return None
     sent = (message.conversacion_id, message.incidencia_id, message.contenido)
@@ -189,4 +191,5 @@ def send_to_incident(
             ):
                 raise NotInAttention
             message = add_message(case, contenido, identificador_envio, incident_id)
+            case.answered()
         return _view(case, message)

@@ -12,7 +12,8 @@ puedan deshabilitar. Lo ajeno recibe la misma respuesta que lo inexistente.
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from enum import StrEnum
+from datetime import datetime
+from time import monotonic
 
 from sqlalchemy import ColumnElement, and_, false, or_, select, true
 from sqlalchemy.orm import Session
@@ -20,41 +21,26 @@ from sqlalchemy.orm import Session
 from app.models import (
     ClienteEmpresarial,
     Conversacion,
-    EventoIncidencia,
     Incidencia,
     Rol,
     Ruc,
     Usuario,
 )
 from app.models.incidents import EstadoIncidencia
+from app.services import changes
 from app.services.changes import InactiveRecord, save, saving
+from app.services.deadlines import apply_deadline, current_time
+from app.services.history import Evento, note
 from app.services.permissions import (
     Access,
     AccessDenied,
     active_user,
     lock_for_attention,
 )
+from app.services.reservations import AccountBusy, within
 from app.services.sessions import CurrentSession
 
 STAFF = frozenset({Rol.ADMINISTRADOR_SOPORTE, Rol.TECNICO})
-
-
-class Evento(StrEnum):
-    """Lo que se anota en el historial de una incidencia."""
-
-    REPORTADA = "REPORTADA"
-    ATENCION_SOLICITADA = "ATENCION_SOLICITADA"
-    TITULO_CORREGIDO = "TITULO_CORREGIDO"
-    ATENCION_ACEPTADA = "ATENCION_ACEPTADA"
-    ASIGNACION_RESERVADA = "ASIGNACION_RESERVADA"
-    ASIGNACION_RECHAZADA = "ASIGNACION_RECHAZADA"
-    ASIGNACION_CANCELADA = "ASIGNACION_CANCELADA"
-    DERIVACION_SOLICITADA = "DERIVACION_SOLICITADA"
-    DERIVACION_ACEPTADA = "DERIVACION_ACEPTADA"
-    DERIVACION_RECHAZADA = "DERIVACION_RECHAZADA"
-    DERIVACION_CANCELADA = "DERIVACION_CANCELADA"
-    INTERVENCION = "INTERVENCION"
-    PRIORIDAD_CAMBIADA = "PRIORIDAD_CAMBIADA"
 
 
 class ClosedIncident(Exception):
@@ -191,6 +177,9 @@ class Case:
     access: Access
     limit_wait: Callable[[], None]
     conversation: Conversacion
+    # Hora única de la operación: la misma para comprobar los plazos y para lo que se
+    # guarda. Con dos, un plazo podría vencer entre una y otra.
+    now: datetime
     incident: Incidencia | None = None
 
     def save(self) -> None:
@@ -198,19 +187,22 @@ class Case:
 
     def note(self, tipo: Evento, incident: Incidencia | None = None, **detalle) -> None:
         """Lo anota en el historial, sin textos de los mensajes ni datos personales."""
-        self.session.add(
-            EventoIncidencia(
-                incidencia_id=(incident or self.incident).id,
-                usuario_id=self.access.usuario_id,
-                tipo=tipo,
-                detalle=detalle,
-            )
-        )
+        id = (incident or self.incident).id
+        note(self.session, id, tipo, self.access.usuario_id, **detalle)
+
+    def answered(self) -> None:
+        """El responsable respondió: termina el plazo que tenía por la reapertura."""
+        if self.incident.tecnico_responsable_id == self.access.usuario_id:
+            self.incident.espera_respuesta = False
+            self.incident.fecha_limite_respuesta = None
 
     def require_open(self) -> None:
         """Una incidencia cerrada o suspendida es de solo lectura."""
         if self.incident.estado == EstadoIncidencia.CERRADA:
             raise ClosedIncident
+        self.require_active_ruc()
+
+    def require_active_ruc(self) -> None:
         if self.suspended():
             raise SuspendedIncident
 
@@ -243,6 +235,7 @@ def _reserve(
     client_id: int,
     conversation_id: int,
     technician_id: int | None = None,
+    responsible_id: int | None = None,
 ) -> tuple[Access, Conversacion]:
     """El cliente queda compartido: no se detiene al resto de sus usuarios.
 
@@ -258,6 +251,13 @@ def _reserve(
     limit_wait()
     if technician_id is not None:
         _require_technician(session, access, technician_id, lock=True)
+        limit_wait()
+    if responsible_id is not None:
+        session.execute(
+            select(Usuario.id)
+            .where(Usuario.id == responsible_id)
+            .with_for_update(read=True)
+        )
         limit_wait()
     # Los mensajes de una conversación se guardan de uno en uno: así, sus números siguen
     # el orden en que se confirmaron y nadie se salta uno al pedir los siguientes.
@@ -276,18 +276,20 @@ def open_conversation(
     actor: CurrentSession,
     conversation_id: int,
     reach: Reach = conversations_of,
+    until: float | None = None,
 ) -> Iterator[Case]:
-    """Reserva una conversación y confirma al terminar."""
+    """Reserva una conversación y confirma al terminar. until: como en saving()."""
     access = active_user(session, actor.access.usuario_id)
     found = find_conversation(session, access, conversation_id, reach)
     client_id = found.cliente_empresarial_id
     session.rollback()
-    with saving(session, actor, ("conversacion", conversation_id)) as limit_wait:
+    turn = ("conversacion", conversation_id)
+    with saving(session, actor, turn, until) as limit_wait:
         access, conversation = _reserve(
             session, actor, limit_wait, client_id, conversation_id
         )
         find_conversation(session, access, conversation_id, reach)
-        yield Case(session, access, limit_wait, conversation)
+        yield Case(session, access, limit_wait, conversation, current_time(session))
 
 
 @contextmanager
@@ -299,12 +301,17 @@ def open_incident(
     reach: Reach = incidents_of,
     technician_id: int | None = None,
     before_waiting: Callable[[Access, Incidencia], None] = lambda *_: None,
+    keep_responsible: bool = False,
 ) -> Iterator[Case]:
     """Reserva una incidencia y su conversación, y confirma al terminar.
 
     technician_id es el técnico al que se asigna o se deriva. before_waiting rechaza lo
     que ya se sabe que no se puede, sin ocupar la incidencia. Como todavía puede cambiar,
-    quien llama lo comprueba otra vez dentro.
+    quien llama lo comprueba otra vez dentro. Con keep_responsible, nadie puede
+    desactivar entretanto a su técnico responsable.
+
+    Si venció un plazo, se guarda primero y por separado: se cumple aunque la operación
+    se rechace.
     """
     access = active_user(session, actor.access.usuario_id)
     found = find_incident(session, access, incident_id, reach)
@@ -312,17 +319,45 @@ def open_incident(
         _require_technician(session, access, technician_id)
     before_waiting(access, found)
     client_id, conversation_id = found.cliente_empresarial_id, found.conversacion_id
+    responsible_id = found.tecnico_responsable_id if keep_responsible else None
     session.rollback()
-    with saving(session, actor, ("conversacion", conversation_id)) as limit_wait:
+
+    def reserve(limit_wait) -> tuple[Access, Conversacion, Incidencia]:
         access, conversation = _reserve(
-            session, actor, limit_wait, client_id, conversation_id, technician_id
+            session,
+            actor,
+            limit_wait,
+            client_id,
+            conversation_id,
+            technician_id,
+            responsible_id,
         )
         limit_wait()
-        session.execute(
-            select(Incidencia.id)
+        incident = session.scalars(
+            select(Incidencia)
             .where(Incidencia.id == incident_id)
             .with_for_update(key_share=True)
-        )
+            .execution_options(populate_existing=True)
+        ).one()
+        return access, conversation, incident
+
+    # El límite de toda la espera, aunque haya que reservar dos veces.
+    until = monotonic() + changes.CHANGE_WAIT
+    with saving(session, actor, ("conversacion", conversation_id)) as limit_wait:
+        access, conversation, incident = reserve(limit_wait)
+        now = current_time(session)
+        while apply_deadline(session, incident, now):
+            session.commit()
+            with within(until):
+                session.connection()
+            access, conversation, incident = reserve(limit_wait)
+            now = current_time(session)
+        if keep_responsible and incident.tecnico_responsable_id not in (
+            None,
+            responsible_id,
+        ):
+            # Cambió mientras se esperaba: al reintentar se reserva al nuevo.
+            raise AccountBusy
         # Pudo cambiar de responsable mientras se esperaba.
         incident = find_incident(session, access, incident_id, reach)
-        yield Case(session, access, limit_wait, conversation, incident)
+        yield Case(session, access, limit_wait, conversation, now, incident)

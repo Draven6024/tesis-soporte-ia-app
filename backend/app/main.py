@@ -14,6 +14,7 @@ from app.api import (
     notifications,
     organizations,
     permissions,
+    resolution,
     sessions,
     users,
 )
@@ -74,6 +75,7 @@ def create_app(settings: ApiSettings) -> FastAPI:
     app.include_router(users.router)
     app.include_router(incidents.router)
     app.include_router(attention.router)
+    app.include_router(resolution.router)
     app.include_router(notifications.router)
 
     return app

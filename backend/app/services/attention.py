@@ -18,6 +18,7 @@ from sqlalchemy import (
     exists,
     func,
     literal,
+    or_,
     select,
     union_all,
 )
@@ -48,7 +49,6 @@ from app.models.incidents import (
 from app.services.cases import (
     STAFF,
     Case,
-    Evento,
     NotInAttention,
     SuspendedIncident,
     TechnicianNotAvailable,
@@ -57,7 +57,14 @@ from app.services.cases import (
     open_incident,
 )
 from app.services.changes import InactiveRecord
-from app.services.incidents import IncidentView, request_attention, view_of
+from app.services.deadlines import (
+    cancel_pending_transfer,
+    finish_assignment,
+    pending_transfer,
+    request_attention,
+)
+from app.services.history import Evento
+from app.services.incidents import IncidentView, view_of
 from app.services.messages import add_system_message
 from app.services.notifications import Aviso, notify, support_team
 from app.services.permissions import Access, AccessDenied, active_user
@@ -302,7 +309,9 @@ def ask_for_technician(
         if incident.estado == EstadoIncidencia.RESUELTA:
             raise AwaitingConfirmation
         if incident.estado == EstadoIncidencia.ABIERTA and not _request(case):
-            request_attention(case, incident, OrigenSolicitud.CLIENTE)
+            request_attention(
+                session, incident, OrigenSolicitud.CLIENTE, case.access.usuario_id
+            )
         return view_of(case, incident)
 
 
@@ -324,11 +333,6 @@ def _assignment(case: Case, estado: EstadoAsignacion) -> AsignacionIncidencia | 
             incidencia_id=case.incident.id, estado=estado
         )
     )
-
-
-def _now(case: Case) -> datetime:
-    """La hora de PostgreSQL, ya con todo reservado: la misma para todo el cambio."""
-    return case.session.scalar(select(func.clock_timestamp()))
 
 
 def _start(
@@ -357,9 +361,8 @@ def _start(
         reservation.fecha_inicio = now
     incident.estado = EstadoIncidencia.EN_ATENCION
     incident.tecnico_responsable_id = me
-    # Saludar ya es responder: si había un plazo por reapertura, termina.
-    incident.espera_respuesta = False
-    incident.fecha_limite_respuesta = None
+    # El saludo automático no es una respuesta: si se derivó después de reabrirla, las dos
+    # horas siguen contando para el nuevo responsable (7.2).
     person = case.session.get_one(Usuario, me)
     add_system_message(
         case, f"Hola, soy {person.nombres} {person.apellidos}. Voy a ayudarte.", incident
@@ -377,8 +380,13 @@ def _refuse_unavailable(
         AsignacionIncidencia.estado == EstadoAsignacion.PENDIENTE,
         AsignacionIncidencia.tecnico_usuario_id != access.usuario_id,
     )
+    # Nadie respondió a tiempo: vuelve a la bandeja en cuanto se reserve.
+    expired = and_(
+        Incidencia.fecha_limite_respuesta <= func.clock_timestamp(), *_not_suspended()
+    )
     available = select(Incidencia.id).where(
-        Incidencia.id == incident.id, _is_waiting(), ~for_someone_else
+        Incidencia.id == incident.id,
+        or_(and_(_is_waiting(), ~for_someone_else), expired),
     )
     if session.scalar(available) is None:
         raise NotAvailable
@@ -419,7 +427,7 @@ def accept_incident(
             or (reservation and reservation.tecnico_usuario_id != me)
         ):
             raise NotAvailable
-        now = _now(case)
+        now = case.now
         request = _request(case)
         if request is None:
             raise NotAvailable
@@ -599,7 +607,7 @@ def _close_reservation(
     case: Case, reservation: AsignacionIncidencia, estado: EstadoAsignacion
 ) -> None:
     reservation.estado = estado
-    reservation.fecha_fin = _now(case)
+    reservation.fecha_fin = case.now
     evento = {
         EstadoAsignacion.CANCELADA: Evento.ASIGNACION_CANCELADA,
         EstadoAsignacion.RECHAZADA: Evento.ASIGNACION_RECHAZADA,
@@ -610,26 +618,16 @@ def _close_reservation(
 # --- Derivar ---
 
 
-def _transfer(case: Case) -> DerivacionIncidencia | None:
-    return case.session.scalar(
-        select(DerivacionIncidencia).filter_by(
-            incidencia_id=case.incident.id, estado=EstadoDerivacion.PENDIENTE
-        )
-    )
-
-
 def _answer_transfer(
     case: Case,
     transfer: DerivacionIncidencia,
     estado: EstadoDerivacion,
-    now: datetime | None = None,
 ) -> None:
     transfer.estado = estado
-    transfer.fecha_respuesta = now or _now(case)
+    transfer.fecha_respuesta = case.now
     evento = {
         EstadoDerivacion.ACEPTADA: Evento.DERIVACION_ACEPTADA,
         EstadoDerivacion.RECHAZADA: Evento.DERIVACION_RECHAZADA,
-        EstadoDerivacion.CANCELADA: Evento.DERIVACION_CANCELADA,
     }[estado]
     case.note(
         evento,
@@ -656,7 +654,7 @@ def request_transfer(
             raise NotInAttention
         if incident.tecnico_responsable_id == tecnico_id:
             raise TechnicianNotAvailable
-        if _transfer(case):
+        if pending_transfer(case.session, case.incident):
             raise PendingTransfer
         session.add(
             DerivacionIncidencia(
@@ -706,7 +704,7 @@ def _answering_transfer(
 
 def _pending_transfer(case: Case, transfer_id: int) -> DerivacionIncidencia:
     """Esa misma: una respuesta atrasada no vale para otra posterior."""
-    transfer = _transfer(case)
+    transfer = pending_transfer(case.session, case.incident)
     if transfer is None or transfer.id != transfer_id:
         raise NoLongerPending
     return transfer
@@ -729,15 +727,9 @@ def accept_transfer(
     """La responsabilidad pasa a quien acepta. El anterior pierde el acceso."""
     with _answering_transfer(session, actor, incident_id, transfer_id) as found:
         case, transfer = found
-        now = _now(case)
-        current = _assignment(case, EstadoAsignacion.VIGENTE)
-        current.estado = EstadoAsignacion.FINALIZADA
-        current.fecha_fin = now
-        current.motivo_fin = MotivoFin.DERIVACION
-        _answer_transfer(case, transfer, EstadoDerivacion.ACEPTADA, now)
-        # Antes de crear la nueva: solo puede haber una vigente.
-        case.save()
-        _start(case, now, OrigenAsignacion.DERIVACION)
+        finish_assignment(session, case.incident, MotivoFin.DERIVACION, case.now)
+        _answer_transfer(case, transfer, EstadoDerivacion.ACEPTADA)
+        _start(case, case.now, OrigenAsignacion.DERIVACION)
         _tell_transfer(case, transfer, Aviso.DERIVACION_ACEPTADA)
         return view_of(case, case.incident)
 
@@ -771,15 +763,8 @@ def cancel_transfer(
         session, actor, incident_id, before_waiting=still_pending
     ) as case:
         case.require_open()
-        transfer = _pending_transfer(case, transfer_id)
-        _answer_transfer(case, transfer, EstadoDerivacion.CANCELADA)
-        notify(
-            session,
-            Aviso.DERIVACION_CANCELADA,
-            [transfer.origen_usuario_id, transfer.destino_usuario_id],
-            incidencia_id=incident_id,
-            except_for={case.access.usuario_id},
-        )
+        _pending_transfer(case, transfer_id)
+        cancel_pending_transfer(session, case.incident, case.access.usuario_id)
         return view_of(case, case.incident)
 
 
@@ -797,6 +782,7 @@ def record_intervention(
         if case.incident.estado == EstadoIncidencia.ABIERTA:
             raise NotInAttention
         case.note(Evento.INTERVENCION, descripcion=descripcion)
+        case.answered()
         return view_of(case, case.incident)
 
 

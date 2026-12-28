@@ -4,7 +4,8 @@ El cliente y el personal de soporte reciben respuestas distintas: el cliente nun
 prioridad, quién es el responsable ni el historial interno.
 """
 
-from datetime import datetime
+from collections.abc import Iterator
+from datetime import UTC, datetime
 from enum import StrEnum
 from functools import partial
 from typing import Annotated, Any
@@ -12,12 +13,20 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool
+from sqlalchemy.orm import Session
 
 from app.api.errors import COMMON_ERRORS, CONFLICT, PossibleDuplicatesResponse
 from app.api.pages import MAX_ID, CurrentPage, Page, RecordId, clean, page_of
-from app.api.security import CurrentUser, DatabaseSession, SnapshotSession
+from app.api.security import (
+    CurrentUser,
+    DatabaseSession,
+    IncidentDataSnapshot,
+    IncidentSnapshot,
+    SnapshotSession,
+    read_on_time,
+)
 from app.models import Incidencia, Mensaje, Rol
-from app.models.incidents import EstadoIncidencia, Prioridad, TipoMensaje
+from app.models.incidents import EstadoIncidencia, MotivoCierre, Prioridad, TipoMensaje
 from app.services import incidents as service
 from app.services import messages
 from app.services.cases import STAFF, Evento
@@ -36,6 +45,9 @@ Contenido = Annotated[
     str, AfterValidator(partial(clean_long_text, Mensaje, "contenido"))
 ]
 Whose = Annotated[DeQuien, Query(description="Las propias, las de trabajadores o todas")]
+States = Annotated[
+    list[EstadoIncidencia] | None, Query(description="Uno o varios. Vacío: todos")
+]
 
 
 class _Sending(BaseModel):
@@ -143,6 +155,8 @@ class _IncidentResponse(BaseModel):
     fecha_limite_confirmacion: datetime | None
     fecha_cierre: datetime | None
     motivo_cierre: str | None
+    puede_reabrirse: bool = Field(description="Se cerró por falta de confirmación")
+    segundos_para_confirmar: int | None = Field(description="Tiempo que queda")
 
 
 class IncidentForClient(_IncidentResponse):
@@ -193,6 +207,12 @@ class EventResponse(BaseModel):
     fecha_hora: datetime
 
 
+def _seconds_left(limit: datetime | None) -> int | None:
+    if limit is None:
+        return None
+    return max(0, int((limit - datetime.now(UTC)).total_seconds()))
+
+
 def incident_response(view: IncidentView) -> IncidentResponse:
     row = view.incidencia
     common = {
@@ -204,6 +224,10 @@ def incident_response(view: IncidentView) -> IncidentResponse:
         "afectado": PersonResponse.model_validate(view.afectado),
         "creado_por": PersonResponse.model_validate(view.creado_por),
         "suspendida": view.suspendida,
+        "puede_reabrirse": row.motivo_cierre == MotivoCierre.FALTA_DE_CONFIRMACION
+        and view.activa
+        and view.afectado.estado,
+        "segundos_para_confirmar": _seconds_left(row.fecha_limite_confirmacion),
     }
     if not view.para_soporte:
         return IncidentForClient(**common, estado=_VISIBLE[row.estado])
@@ -337,20 +361,47 @@ def report_incident(
 
     Si la persona afectada tiene otras sin cerrar con ese RUC, las devuelve con el código
     POSIBLES_DUPLICADOS. Para registrarla de todos modos se envía confirma_nueva.
+
+    Espera dos segundos como máximo antes de empezar a confirmar; lo ya empezado puede
+    acabar después. Si no llega respuesta, o llega un error 500 o 503, se repite con el
+    mismo identificador_envio: si ya se había guardado, devuelve esa misma incidencia.
     """
     view = service.report_incident(session, current, **data.model_dump())
     return incident_response(view)
 
 
+def open_incidents_snapshot(
+    current: CurrentUser,
+    session: DatabaseSession,
+    page: CurrentPage,
+    de: Whose = DeQuien.TODAS,
+    estado: States = None,
+    ruc_id: QueryId = None,
+    cliente_id: QueryId = None,
+) -> Iterator[Session]:
+    """Con los plazos cumplidos, solo los que cambiarían lo que pide."""
+    scope = service.changes_the_page(
+        current.access,
+        service.matching(current.access, de, ruc_id, cliente_id),
+        estado or [],
+        limit=page.por_pagina,
+        offset=page.offset,
+    )
+    yield from read_on_time(session, current, scope)
+
+
+IncidentsSnapshot = Annotated[
+    Session, Depends(open_incidents_snapshot, scope="function")
+]
+
+
 @router.get("/incidents", tags=["Incidencias"])
 def list_incidents(
     current: CurrentUser,
-    session: SnapshotSession,
+    session: IncidentsSnapshot,
     page: CurrentPage,
     de: Whose = DeQuien.TODAS,
-    estado: Annotated[
-        list[EstadoIncidencia] | None, Query(description="Uno o varios. Vacío: todos")
-    ] = None,
+    estado: States = None,
     ruc_id: QueryId = None,
     cliente_id: QueryId = None,
 ) -> Page[IncidentResponse]:
@@ -370,7 +421,7 @@ def list_incidents(
 
 @router.get("/incidents/{id}", tags=["Incidencias"])
 def get_incident(
-    id: RecordId, current: CurrentUser, session: SnapshotSession
+    id: RecordId, current: CurrentUser, session: IncidentSnapshot
 ) -> IncidentResponse:
     return incident_response(
         service.get_incident(session, current.access.usuario_id, id)
@@ -387,7 +438,7 @@ def change_title(
 
 @router.get("/incidents/{id}/messages", tags=["Incidencias"])
 def list_incident_messages(
-    id: RecordId, current: CurrentUser, session: SnapshotSession, tramo: CurrentRange
+    id: RecordId, current: CurrentUser, session: IncidentDataSnapshot, tramo: CurrentRange
 ) -> MessagesResponse:
     """El primero es la descripción original."""
     found = messages.list_incident_messages(
@@ -411,7 +462,7 @@ def send_to_incident(
 
 @router.get("/incidents/{id}/events", tags=["Incidencias"])
 def list_events(
-    id: RecordId, current: CurrentUser, session: SnapshotSession, page: CurrentPage
+    id: RecordId, current: CurrentUser, session: IncidentSnapshot, page: CurrentPage
 ) -> Page[EventResponse]:
     """Historial interno. Solo para el técnico responsable y el administrador."""
     rows, total = service.list_events(

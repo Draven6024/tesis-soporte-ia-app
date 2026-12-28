@@ -199,6 +199,11 @@ ACCESS = {
     ("POST", "/incidents/{id}/transfer/accept"): {"offered": who(ALWAYS, admin=None)},
     ("POST", "/incidents/{id}/transfer/reject"): {"offered": who(ALWAYS, admin=None)},
     ("POST", "/incidents/{id}/transfer/cancel"): {"incident": who(ALWAYS)},
+    # Resolver: solo quien la atiende. Confirmar, continuar y reabrir: el cliente (6.7).
+    ("POST", "/incidents/{id}/resolve"): {"incident": who(ALWAYS, admin=None)},
+    ("POST", "/incidents/{id}/confirm"): {"incident": CLIENT},
+    ("POST", "/incidents/{id}/continue"): {"incident": CLIENT},
+    ("POST", "/incidents/{id}/reopen"): {"incident": CLIENT},
     ("POST", "/incidents/{id}/interventions"): {"incident": who(ALWAYS)},
     ("PUT", "/incidents/{id}/priority"): {"incident": who(ALWAYS)},
     ("GET", "/incidents/{id}/affected-person"): {"incident": who(ALWAYS)},
@@ -651,6 +656,15 @@ class World:
             ("POST", "/incidents/{id}/interventions"): {
                 "descripcion": f"Llamada a {company.mark}"
             },
+            ("POST", "/incidents/{id}/resolve"): {"identificador_envio": str(uuid4())},
+            ("POST", "/incidents/{id}/confirm"): {
+                "calificacion": 4,
+                "fecha_resolucion": "2026-01-01T00:00:00Z",
+            },
+            ("POST", "/incidents/{id}/continue"): {
+                "fecha_resolucion": "2026-01-01T00:00:00Z"
+            },
+            ("POST", "/incidents/{id}/reopen"): {"fecha_cierre": "2026-01-01T00:00:00Z"},
             ("PUT", "/incidents/{id}/priority"): {
                 "prioridad": "ALTA",
                 "motivo": f"{company.mark} {next(self._numbers)}",

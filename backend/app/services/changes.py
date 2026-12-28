@@ -9,6 +9,7 @@ saving(), la usan también las conversaciones y las incidencias.
 from collections.abc import Callable, Hashable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from time import monotonic
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -111,14 +112,19 @@ def save(session: Session, limit_wait: Callable[[], None]) -> None:
 
 @contextmanager
 def saving(
-    session: Session, actor: CurrentSession, turn: Hashable
+    session: Session,
+    actor: CurrentSession,
+    turn: Hashable,
+    until: float | None = None,
 ) -> Iterator[Callable[[], None]]:
     """Espera turno y, al terminar, lo confirma todo junto, o nada.
 
     Quien llama comprueba el acceso antes, para no ocupar turnos ajenos, y otra vez
-    dentro, con todo reservado. Entrega la función que limita las esperas.
+    dentro, con todo reservado. Entrega la función que limita las esperas. until es la
+    hora límite (de monotonic), si la operación ya empezó a esperar antes.
     """
-    with reserved(session, turn, CHANGE_WAIT) as limit_wait:
+    seconds = CHANGE_WAIT if until is None else max(0, until - monotonic())
+    with reserved(session, turn, seconds) as limit_wait:
         try:
             yield limit_wait
             save(session, limit_wait)

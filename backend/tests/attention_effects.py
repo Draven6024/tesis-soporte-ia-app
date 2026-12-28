@@ -1,8 +1,10 @@
 """Qué debe cambiar con cada operación de atención de una incidencia, y nada más."""
 
+from datetime import timedelta
+
 from access_matrix import ADMIN, TECNICO
 from api_tools import update
-from incident_tools import offer
+from incident_tools import offer, row
 from integrity_tools import insert
 
 ACTIONS = {
@@ -14,7 +16,16 @@ ACTIONS = {
     "transfer",
     "interventions",
     "priority",
+    "resolve",
+    "confirm",
+    "continue",
+    "reopen",
 }
+
+# Lo que debe quedar vacío cuando no está resuelta ni cerrada.
+NOT_SOLVED = dict.fromkeys(
+    ("fecha_resolucion", "fecha_limite_confirmacion", "fecha_cierre", "motivo_cierre")
+)
 
 
 def applies(path):
@@ -53,7 +64,10 @@ def _settle(db, id, *, responsible):
         db,
         "UPDATE incidencia SET tecnico_responsable_id = CAST(:t AS bigint),"
         " estado = CASE WHEN CAST(:t AS bigint) IS NULL THEN 'ABIERTA'"
-        " ELSE 'EN_ATENCION' END WHERE id = :id",
+        " ELSE 'EN_ATENCION' END, espera_respuesta = false,"
+        " fecha_limite_respuesta = NULL, fecha_resolucion = NULL,"
+        " fecha_limite_confirmacion = NULL, fecha_cierre = NULL, motivo_cierre = NULL"
+        " WHERE id = :id",
         t=responsible,
         id=id,
     )
@@ -96,6 +110,15 @@ def prepare(world, db, actor, path, id):
             **{"origen": "ADMINISTRADOR", "estado": "PENDIENTE"},
             **common,
         )
+    if step in ("confirm", "continue"):
+        update(
+            db,
+            "UPDATE incidencia SET estado = 'RESUELTA', fecha_resolucion = now(),"
+            " fecha_limite_confirmacion = now() + interval '48 hours' WHERE id = :id",
+            id=id,
+        )
+    if step == "reopen":
+        close_unconfirmed(db, id)
     if step.startswith("transfer/"):
         _add(
             db,
@@ -109,7 +132,34 @@ def prepare(world, db, actor, path, id):
 
 def answer_for(db, path, id):
     """El cuerpo de la petición, si responde a una reserva o a una derivación."""
-    return offer(db, id, _step(path)) if "/" in _step(path) else None
+    step = _step(path)
+    if step in ("confirm", "continue"):
+        solved = row(db, "incidencia", id).fecha_resolucion.isoformat()
+        return {"fecha_resolucion": solved} | (
+            {"calificacion": 4} if step == "confirm" else {}
+        )
+    if step == "reopen":
+        return {"fecha_cierre": row(db, "incidencia", id).fecha_cierre.isoformat()}
+    return offer(db, id, step) if "/" in step else None
+
+
+def close_unconfirmed(db, id):
+    """Cerrada hace una hora, porque nadie confirmó en 48."""
+    update(
+        db,
+        "UPDATE incidencia SET estado = 'CERRADA',"
+        " motivo_cierre = 'FALTA_DE_CONFIRMACION',"
+        " fecha_creacion = LEAST(fecha_creacion, now() - interval '49 hours'),"
+        " fecha_resolucion = now() - interval '49 hours',"
+        " fecha_cierre = now() - interval '1 hour' WHERE id = :id",
+        id=id,
+    )
+    update(
+        db,
+        "UPDATE asignacion_incidencia SET estado = 'FINALIZADA', motivo_fin = 'CIERRE',"
+        " fecha_fin = clock_timestamp() WHERE incidencia_id = :id AND estado = 'VIGENTE'",
+        id=id,
+    )
 
 
 def restore(world, db, actor, id):
@@ -191,6 +241,41 @@ def check(world, actor, path, id, body, before, after, changed, edited):
             {"prioridad_actual": "ALTA", "motivo_prioridad": body and body.get("motivo")},
             set(),
         ),
+        "resolve": (
+            "RESUELTA",
+            {
+                "estado": "RESUELTA",
+                "fecha_resolucion": incident.fecha_resolucion,
+                "fecha_limite_confirmacion": incident.fecha_resolucion
+                and incident.fecha_resolucion + timedelta(hours=48),
+            },
+            {("INCIDENCIA_RESUELTA", p) for p in people},
+        ),
+        "confirm": (
+            "CONFIRMADA",
+            {
+                "estado": "CERRADA",
+                "motivo_cierre": "CONFIRMADA",
+                "fecha_cierre": incident.fecha_cierre,
+                "fecha_limite_confirmacion": None,
+            },
+            {("INCIDENCIA_CONFIRMADA", technician)},
+        ),
+        "continue": (
+            "PROBLEMA_CONTINUA",
+            {"estado": "EN_ATENCION"} | NOT_SOLVED,
+            {("PROBLEMA_CONTINUA", technician)},
+        ),
+        "reopen": (
+            "REABIERTA",
+            {
+                "estado": "EN_ATENCION",
+                "espera_respuesta": True,
+                "fecha_limite_respuesta": incident.fecha_limite_respuesta,
+            }
+            | NOT_SOLVED,
+            {("INCIDENCIA_REABIERTA", technician)},
+        ),
     }[step]
 
     (row,) = changed.pop("evento_incidencia")
@@ -235,6 +320,35 @@ def check(world, actor, path, id, body, before, after, changed, edited):
             "assignment/cancel": [("CANCELADA", technician)],
             "assignment/reject": [("RECHAZADA", technician)],
         }[step]
+    if step == "reopen":
+        # La anterior terminó al cerrarse: es una nueva, con el mismo técnico.
+        (row,) = changed.pop("asignacion_incidencia")
+        new = after["asignacion_incidencia"][row]
+        assert row not in before["asignacion_incidencia"]
+        assert (new.estado, new.origen, new.tecnico_usuario_id) == (
+            "VIGENTE",
+            "REAPERTURA",
+            technician,
+        )
+    if step == "confirm":
+        (row,) = changed.pop("asignacion_incidencia")
+        assert edit("asignacion_incidencia", row) == {
+            "estado": "FINALIZADA",
+            "motivo_fin": "CIERRE",
+            "fecha_fin": incident.fecha_cierre,
+        }
+        (row,) = changed.pop("evaluacion_incidencia")
+        rating = after["evaluacion_incidencia"][row]
+        assert (rating.incidencia_id, rating.usuario_id, rating.calificacion) == (
+            id,
+            me,
+            body["calificacion"],
+        )
+        # Quienes escribieron o intervinieron en esa incidencia, si los hay.
+        for row in changed.pop("evaluacion_tecnico", ()):
+            person = after["evaluacion_tecnico"][row]
+            assert person.evaluacion_incidencia_id == rating.id
+            assert person.tecnico_usuario_id in everyone
     if step.startswith("transfer"):
         (row,) = changed.pop("derivacion_incidencia")
         transfer = after["derivacion_incidencia"][row]

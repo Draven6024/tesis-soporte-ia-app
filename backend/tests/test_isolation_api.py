@@ -528,7 +528,7 @@ def test_fields_added_by_hand_change_nothing(world, db, actor, whose):
         # perform() comprueba qué filas cambian, con qué valores y a quién pertenecen.
         perform(world, db, device, actor, case, company=company, added=fields)
         tried += 1
-    assert tried == {ADMIN: 48, TECNICO: 37, JEFE: 12}[actor.rol]
+    assert tried == {ADMIN: 48, TECNICO: 38, JEFE: 15}[actor.rol]
 
 
 # --- Sesiones ---
