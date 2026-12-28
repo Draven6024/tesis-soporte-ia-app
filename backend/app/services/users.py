@@ -21,7 +21,14 @@ from app.core.passwords import (
     generate_temporary_password,
     hash_password,
 )
-from app.models import DireccionRuc, HistorialContrasena, Rol, Ruc, Usuario
+from app.models import (
+    Conversacion,
+    DireccionRuc,
+    HistorialContrasena,
+    Rol,
+    Ruc,
+    Usuario,
+)
 from app.models import UsuarioDireccion as Asignacion
 from app.services.audit import Accion
 from app.services.changes import (
@@ -211,6 +218,8 @@ def register_user(
 ) -> tuple[Usuario, SecretStr]:
     """Crea una cuenta activa y devuelve su contraseña temporal, que no se guarda.
 
+    La de un jefe o un trabajador nace con su conversación permanente.
+
     Un trabajador nace con su dirección principal y, si no tiene correo, con un nombre
     de usuario generado.
     """
@@ -248,6 +257,8 @@ def register_user(
         else:
             user = create(None)
         session.add(HistorialContrasena(usuario=user, contrasena_hash=password_hash))
+        if client_id is not None:
+            session.add(Conversacion(usuario=user))
         if rol is Rol.TRABAJADOR:
             _set_addresses(current, user, direccion_principal_id, set())
     return user, password

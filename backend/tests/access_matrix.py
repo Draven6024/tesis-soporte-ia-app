@@ -240,7 +240,7 @@ class World:
 
     def _complete(self, connection, label, data):
         def user(rol, mark, **owner):
-            return insert(
+            id = insert(
                 connection,
                 "usuario",
                 rol=rol,
@@ -249,6 +249,9 @@ class World:
                 debe_cambiar_contrasena=True,  # Todavía sin usar.
                 **owner,
             )
+            if rol in (JEFE, TRABAJADOR):
+                insert(connection, "conversacion", usuario_id=id, **owner)
+            return id
 
         def rename(table, column, id, value):
             query = f"UPDATE {table} SET {column} = :value WHERE id = :id"

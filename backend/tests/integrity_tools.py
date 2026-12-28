@@ -96,6 +96,16 @@ VALID = {
         "habilitado": True,
     },
     "registro_actividad": {"accion": "ACCION_FICTICIA", "entidad": "RUC"},
+    "conversacion": {},
+    "incidencia": {"titulo": "No imprime la caja"},
+    "mensaje": {"tipo": "USUARIO", "contenido": "La impresora no responde."},
+    "solicitud_atencion": {"origen": "REPORTE"},
+    "asignacion_incidencia": {"origen": "BANDEJA", "estado": "VIGENTE"},
+    "derivacion_incidencia": {"motivo": "Necesita revisar la red"},
+    "evento_incidencia": {"tipo": "EVENTO_FICTICIO"},
+    "notificacion": {"tipo": "AVISO_FICTICIO"},
+    "evaluacion_incidencia": {"calificacion": 4},
+    "evaluacion_tecnico": {},
 }
 
 
@@ -123,27 +133,43 @@ def rejected(connection, code, constraint=None, column=None):
 def delete_all_rows(engine):
     """Vacía la base de pruebas, para las que guardan datos de verdad.
 
-    Borrar proveedoras o usuarios exige permisos sobre la auditoría que la aplicación no
-    tiene. Aquí se conceden los que falten y se retiran en la misma transacción: si algo
-    falla, no quedan concedidos. Solo es posible porque el usuario es propietario de la
-    tabla. Los que ya tuviera no se retiran: eso ocultaría un error de la migración.
+    Borrar proveedoras o usuarios exige permisos sobre la auditoría y las incidencias que
+    la aplicación no tiene. Aquí se conceden los que falten y se retiran en la misma
+    transacción: si algo falla, no quedan concedidos. Solo es posible porque el usuario es
+    propietario de las tablas. Los que ya tuviera no se retiran: eso ocultaría un error de
+    la migración.
     """
+    tables = list(Base.metadata.tables)
     with engine.begin() as connection:
-        missing = connection.scalars(
+        missing = connection.execute(
             text(
-                "SELECT p FROM unnest(ARRAY['UPDATE', 'DELETE']) p"
-                " WHERE NOT has_table_privilege('registro_actividad', p)"
-            )
+                "SELECT t, p FROM unnest(CAST(:tables AS text[])) t,"
+                " unnest(ARRAY['UPDATE', 'DELETE']) p"
+                " WHERE NOT has_table_privilege(t, p)"
+            ),
+            {"tables": tables},
         ).all()
-        for privilege in missing:
-            connection.execute(
-                text(f"GRANT {privilege} ON registro_actividad TO CURRENT_USER")
-            )
+        # Al retirar un permiso de la tabla se pierde también el de sus columnas.
+        columns = connection.execute(
+            text(
+                "SELECT t, attname FROM unnest(CAST(:tables AS text[])) t"
+                " JOIN pg_attribute ON attrelid = to_regclass(t) AND attnum > 0"
+                " WHERE NOT has_table_privilege(t, 'UPDATE')"
+                " AND has_column_privilege(attrelid, attnum, 'UPDATE')"
+            ),
+            {"tables": tables},
+        ).all()
+        for table, privilege in missing:
+            connection.execute(text(f"GRANT {privilege} ON {table} TO CURRENT_USER"))
         for table in reversed(Base.metadata.sorted_tables):
             connection.execute(table.delete())
-        for privilege in missing:
+        for table, privilege in missing:
             connection.execute(
-                text(f"REVOKE {privilege} ON registro_actividad FROM CURRENT_USER")
+                text(f"REVOKE {privilege} ON {table} FROM CURRENT_USER")
+            )
+        for table, column in columns:
+            connection.execute(
+                text(f"GRANT UPDATE ({column}) ON {table} TO CURRENT_USER")
             )
 
 
@@ -169,7 +195,10 @@ def create_provider(session, label, ruc):
             else {"cliente_empresarial_id": client}
         )
         email = f"{rol}.{number}@{label}.example"
-        return insert(connection, "usuario", rol=rol, correo=email, **owner)
+        user = insert(connection, "usuario", rol=rol, correo=email, **owner)
+        if not staff:
+            insert(connection, "conversacion", usuario_id=user, **owner)
+        return user
 
     users = {rol: create_user(rol) for rol in Rol}
     second_admin = create_user(Rol.ADMINISTRADOR_SOPORTE, 2)

@@ -24,6 +24,18 @@ MIGRATIONS = {
         "sesion_usuario",
     },
     "6986b7ea07e2": {"permiso_rol", "registro_actividad"},
+    "5d910ffb14e5": {
+        "conversacion",
+        "incidencia",
+        "mensaje",
+        "solicitud_atencion",
+        "asignacion_incidencia",
+        "derivacion_incidencia",
+        "evento_incidencia",
+        "notificacion",
+        "evaluacion_incidencia",
+        "evaluacion_tecnico",
+    },
 }
 HEAD = list(MIGRATIONS)[-1]
 CONTROL_TABLE = "alembic_version"
@@ -120,6 +132,12 @@ def full_structure(engine):
             f"SELECT relname::text, relacl::text FROM pg_class WHERE {in_public}"
             " ORDER BY 1",
         ),
+        "permisos por columna": rows(
+            engine,
+            "SELECT attrelid::regclass::text, attname::text, attacl::text"
+            " FROM pg_attribute JOIN pg_class ON pg_class.oid = attrelid"
+            f" WHERE {in_public} AND attacl IS NOT NULL ORDER BY 1, 2",
+        ),
     }
 
 
@@ -168,6 +186,58 @@ def test_new_migrations_keep_existing_organizations(
 
         command.downgrade(config, "eb1c3daade37")
         assert rows(migrated_engine, query) == before
+    finally:
+        command.upgrade(config, "head")
+        if not database_lock.lost:
+            delete_all_rows(migrated_engine)
+
+
+def test_existing_client_accounts_receive_their_conversation(
+    migrated_engine, database_settings, database_lock
+):
+    """También las inactivas. El personal de soporte no tiene."""
+    config = alembic_config(database_settings)
+    users = "SELECT id, rol, correo, estado FROM usuario ORDER BY id"
+
+    try:
+        command.downgrade(config, "6986b7ea07e2")
+        with migrated_engine.begin() as connection:
+            provider = insert(connection, "empresa_proveedora")
+            staff = {"empresa_proveedora_id": provider}
+            clients = [
+                insert(connection, "cliente_empresarial", nombre=name, **staff)
+                for name in ("Sol", "Luna")
+            ]
+            for rol in ("ADMINISTRADOR_SOPORTE", "TECNICO"):
+                insert(connection, "usuario", rol=rol, correo=f"{rol}@x.example", **staff)
+            expected = [
+                (
+                    insert(
+                        connection,
+                        "usuario",
+                        rol=rol,
+                        correo=f"{rol}.{client}.{active}@x.example",
+                        cliente_empresarial_id=client,
+                        estado=active,
+                    ),
+                    client,
+                )
+                for client in clients
+                for rol in ("JEFE_MYPE", "TRABAJADOR")
+                for active in (True, False)
+            ]
+        before = rows(migrated_engine, users)
+
+        command.upgrade(config, "head")
+        found = rows(
+            migrated_engine,
+            "SELECT usuario_id, cliente_empresarial_id FROM conversacion ORDER BY 1",
+        )
+        assert [tuple(row) for row in found] == expected
+        assert rows(migrated_engine, users) == before
+
+        command.downgrade(config, "6986b7ea07e2")
+        assert rows(migrated_engine, users) == before
     finally:
         command.upgrade(config, "head")
         if not database_lock.lost:

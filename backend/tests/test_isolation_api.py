@@ -55,6 +55,19 @@ OWNED = {
     "sesion_usuario": _OF_USER,
     "permiso_rol": " WHERE t.empresa_proveedora_id = :id",
     "registro_actividad": " WHERE t.empresa_proveedora_id = :id",
+    "conversacion": _OF_USER,
+    "incidencia": " WHERE t.empresa_proveedora_id = :id",
+    "mensaje": " JOIN conversacion v ON v.id = t.conversacion_id"
+    " JOIN cliente_empresarial c ON c.id = v.cliente_empresarial_id"
+    " WHERE c.empresa_proveedora_id = :id",
+    "solicitud_atencion": " WHERE t.empresa_proveedora_id = :id",
+    "asignacion_incidencia": " WHERE t.empresa_proveedora_id = :id",
+    "derivacion_incidencia": " WHERE t.empresa_proveedora_id = :id",
+    "evento_incidencia": " JOIN incidencia i ON i.id = t.incidencia_id"
+    " WHERE i.empresa_proveedora_id = :id",
+    "notificacion": _OF_USER,
+    "evaluacion_incidencia": " WHERE t.empresa_proveedora_id = :id",
+    "evaluacion_tecnico": " WHERE t.empresa_proveedora_id = :id",
 }
 
 

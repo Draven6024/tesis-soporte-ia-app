@@ -43,6 +43,8 @@ class Usuario(CommonColumns, Base):
     __table_args__ = (
         # Destino de una clave compuesta de UsuarioDireccion.
         UniqueConstraint("id", "cliente_empresarial_id"),
+        # Destino de las claves del personal de soporte en las incidencias.
+        UniqueConstraint("id", "empresa_proveedora_id"),
         # Únicos sin distinguir mayúsculas. Misma técnica que el nombre del cliente.
         Index(
             "uq_usuario_correo",

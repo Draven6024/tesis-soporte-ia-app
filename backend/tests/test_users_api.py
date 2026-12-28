@@ -32,10 +32,17 @@ from integrity_tools import (
 )
 from pydantic import SecretStr
 from sqlalchemy import select, text
+from sqlalchemy.orm import Session
 
 from app.api.users import CreatedUser, RecoveryLinkResponse
 from app.core.passwords import verify_password
-from app.models import HistorialContrasena, Rol, TokenRecuperacion, Usuario
+from app.models import (
+    Conversacion,
+    HistorialContrasena,
+    Rol,
+    TokenRecuperacion,
+    Usuario,
+)
 from app.models import UsuarioDireccion as Asignacion
 from app.services import changes, users
 from app.services.permissions import AccessDenied, Permiso
@@ -110,6 +117,39 @@ def test_a_new_account_starts_with_a_temporary_password(app, admin, staff, db, r
     assert code(device.call("GET", "/prueba")) == (403, "CONTRASENA_TEMPORAL")
     assert device.change_password(SecretStr(password), NEW).status_code == 204
     assert device.login(PERSON["correo"], NEW).status_code == 200
+
+
+@pytest.mark.parametrize("rol", [TECNICO, JEFE, TRABAJADOR])
+def test_only_client_accounts_start_with_a_conversation(admin, staff, db, rol):
+    before = db.scalars(select(Conversacion.id)).all()
+
+    id = admin.call(*registrations(staff)[rol]).json()["usuario"]["id"]
+
+    db.rollback()
+    new = db.scalars(select(Conversacion).where(Conversacion.id.not_in(before))).all()
+    expected = [] if rol == TECNICO else [(id, staff["client"])]
+    assert [(c.usuario_id, c.cliente_empresarial_id) for c in new] == expected
+
+
+@pytest.mark.parametrize("rol", [JEFE, TRABAJADOR])
+def test_an_account_is_not_saved_without_its_conversation(
+    migrated_engine, acting, staff, db, monkeypatch, rol
+):
+    class Failure(Exception):
+        pass
+
+    def fail(**_):
+        raise Failure
+
+    monkeypatch.setattr(users, "Conversacion", fail)
+    address = staff["address"] if rol == TRABAJADOR else None
+    person = PERSON | {"telefono": None, "direccion_principal_id": address}
+    before = everything(db)
+
+    with Session(migrated_engine) as session, pytest.raises(Failure):
+        users.register_user(session, acting[ADMIN], rol, staff["client"], **person)
+
+    assert everything(db) == before
 
 
 def test_a_worker_without_email_gets_a_username(app, admin, staff, monkeypatch):

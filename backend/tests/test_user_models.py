@@ -25,6 +25,19 @@ from app.models import (
 )
 
 ORGANIZATIONS = {"empresa_proveedora", "cliente_empresarial", "ruc", "direccion_ruc"}
+# Tienen sus propias pruebas, en test_incident_models.py.
+INCIDENTS = {
+    "conversacion",
+    "incidencia",
+    "mensaje",
+    "solicitud_atencion",
+    "asignacion_incidencia",
+    "derivacion_incidencia",
+    "evento_incidencia",
+    "notificacion",
+    "evaluacion_incidencia",
+    "evaluacion_tecnico",
+}
 TIMESTAMP = "TIMESTAMP WITH TIME ZONE"
 
 # Columna: (tipo, admite nulos). El id se comprueba aparte.
@@ -121,7 +134,7 @@ FOREIGN_KEYS = {
     },
 }
 UNIQUES = {
-    "usuario": {("id", "cliente_empresarial_id")},
+    "usuario": {("id", "cliente_empresarial_id"), ("id", "empresa_proveedora_id")},
     "usuario_direccion": set(),
     "historial_contrasena": set(),
     "token_recuperacion": {("token_hash",)},
@@ -153,7 +166,7 @@ def roles_in(table, constraint):
 
 
 def test_only_the_approved_tables_are_registered():
-    assert set(Base.metadata.tables) == ORGANIZATIONS | set(COLUMNS)
+    assert set(Base.metadata.tables) == ORGANIZATIONS | set(COLUMNS) | INCIDENTS
 
 
 @by_table

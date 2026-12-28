@@ -184,6 +184,16 @@ def _check_account(rol, client_id, body, content, provider, after, changed):
     """La cuenta tiene el rol del endpoint, su dueño y la contraseña entregada."""
     id = content["usuario"]["id"]
     expected = {"usuario", "historial_contrasena"}
+    if rol != TECNICO:
+        expected.add("conversacion")
+        (conversation,) = changed["conversacion"]
+        row = after["conversacion"][conversation]
+        _is_new(
+            row,
+            usuario_id=id,
+            cliente_empresarial_id=client_id,
+            fecha_actualizacion=row.fecha_creacion,
+        )
     if rol == TRABAJADOR:
         expected.add("usuario_direccion")
         (assignment,) = changed["usuario_direccion"]
