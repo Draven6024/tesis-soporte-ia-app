@@ -225,7 +225,8 @@ def test_its_own_limit_is_always_recognized(migrated_engine):
 
 # El bloqueo que detiene una confirmación. Solo lo usan estas pruebas.
 BARRIER = 48
-# Segundos. Solo evita que una prueba fallida espere para siempre.
+# Segundos que se espera, como máximo, a que se detenga la confirmación, y otros tantos a
+# su respuesta. No limita el resto de la prueba.
 PATIENCE = 60
 
 

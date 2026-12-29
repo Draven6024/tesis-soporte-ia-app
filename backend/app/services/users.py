@@ -52,6 +52,7 @@ from app.services.recovery import (
     revoke_links,
 )
 from app.services.sessions import CurrentSession, MotivoRevocacion
+from app.services.suspension import release_technician
 
 # Permiso para registrar y modificar las cuentas de cada rol.
 _EDIT = {
@@ -375,11 +376,14 @@ def correct_email(
 def deactivate_user(session: Session, actor: CurrentSession, target_id: int) -> Usuario:
     """Suspende una cuenta, cierra sus sesiones y revoca sus enlaces.
 
-    Sus direcciones asignadas se conservan. Si ya estaba inactiva, no hace nada.
+    Sus direcciones asignadas se conservan. Lo que atendía un técnico vuelve a la
+    bandeja. Si ya estaba inactiva, no hace nada.
     """
     with _change_user(session, actor, target_id, _CHANGE_STATE) as (current, user):
         if user.estado:
             user.estado = False
+            if user.rol == Rol.TECNICO:
+                release_technician(current, user.id)
             close_access(
                 current,
                 [user.id],

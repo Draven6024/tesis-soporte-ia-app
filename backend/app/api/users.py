@@ -286,7 +286,10 @@ def correct_email(
 def deactivate_user(
     id: RecordId, current: CurrentUser, session: DatabaseSession
 ) -> UserSummary:
-    """Suspende una cuenta y cierra todas sus sesiones."""
+    """Suspende una cuenta y cierra todas sus sesiones.
+
+    Las incidencias que atendía un técnico vuelven a la bandeja.
+    """
     user = service.deactivate_user(session, current, id)
     return UserSummary.model_validate(user)
 

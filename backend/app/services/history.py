@@ -1,10 +1,14 @@
 """Historial de una incidencia: qué pasó, quién lo hizo y cuándo."""
 
+from collections.abc import Collection
 from enum import StrEnum
+from typing import Any
 
+from sqlalchemy import SQLColumnExpression
 from sqlalchemy.orm import Session
 
-from app.models import EventoIncidencia
+from app.models import EventoIncidencia, Incidencia
+from app.services.batches import add_for_each
 
 
 class Evento(StrEnum):
@@ -29,6 +33,8 @@ class Evento(StrEnum):
     CERRADA_SIN_CONFIRMAR = "CERRADA_SIN_CONFIRMAR"
     REABIERTA = "REABIERTA"
     DEVUELTA_A_BANDEJA = "DEVUELTA_A_BANDEJA"
+    SUSPENDIDA = "SUSPENDIDA"
+    RECUPERADA = "RECUPERADA"
 
 
 def note(
@@ -46,4 +52,23 @@ def note(
             tipo=tipo,
             detalle=detalle,
         )
+    )
+
+
+def note_all(
+    session: Session,
+    incidents: Collection[Incidencia],
+    tipo: Evento,
+    usuario_id: int | None,
+    detalle: dict[str, Any] | SQLColumnExpression,
+) -> None:
+    """Lo anota en todas, con una sola consulta."""
+    add_for_each(
+        session,
+        incidents,
+        EventoIncidencia,
+        incidencia_id=Incidencia.id,
+        usuario_id=usuario_id,
+        tipo=tipo,
+        detalle=detalle,
     )

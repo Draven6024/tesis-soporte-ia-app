@@ -5,10 +5,24 @@ también antes de consultar esas incidencias y dentro de cada operación, con la
 reservada. Aplicarlo dos veces no cambia nada más.
 """
 
+from collections.abc import Collection, Mapping
 from datetime import datetime, timedelta
 from time import monotonic
 
-from sqlalchemy import ColumnElement, Row, Select, func, select, union_all
+from sqlalchemy import (
+    ARRAY,
+    BigInteger,
+    ColumnElement,
+    DateTime,
+    Row,
+    Select,
+    String,
+    func,
+    literal,
+    select,
+    union_all,
+    update,
+)
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -28,8 +42,15 @@ from app.models.incidents import (
     OrigenSolicitud,
 )
 from app.services import changes
-from app.services.history import Evento, note
-from app.services.notifications import Aviso, notify, support_team
+from app.services.batches import (
+    SYNCHRONIZED,
+    add_for_each,
+    one_of,
+    these,
+    update_all,
+)
+from app.services.history import Evento, note, note_all
+from app.services.notifications import Aviso, notify, notify_team, support_team
 from app.services.reservations import AccountBusy, reserved
 
 TO_CONFIRM = timedelta(hours=48)
@@ -43,22 +64,38 @@ def current_time(session: Session) -> datetime:
     return session.scalar(select(func.clock_timestamp()))
 
 
-# --- Cambios de responsable, con la incidencia ya reservada ---
+# --- Cambios de responsable, con las incidencias ya reservadas ---
+#
+# Pueden ser muchas, de la misma proveedora: se tratan juntas, sin hacer consultas
+# por cada una. ends dice cuándo dejó de tener responsable cada una.
 
 
-def finish_assignment(
-    session: Session, incident: Incidencia, motivo: MotivoFin, when: datetime
+def finish_assignments(
+    session: Session, ends: Mapping[Incidencia, datetime], motivo: MotivoFin
 ) -> None:
-    current = session.scalar(
-        select(AsignacionIncidencia).filter_by(
-            incidencia_id=incident.id, estado=EstadoAsignacion.VIGENTE
+    """Termina la asignación vigente de cada una, a su hora."""
+    # Una tabla con el número y la hora de cada una.
+    ended = (
+        func.unnest(
+            literal([incident.id for incident in ends], ARRAY(BigInteger)),
+            literal([*ends.values()], ARRAY(DateTime(timezone=True))),
         )
+        .table_valued("id", "fecha")
+        .render_derived()
     )
-    current.estado = EstadoAsignacion.FINALIZADA
-    current.fecha_fin = when
-    current.motivo_fin = motivo
-    # Antes de crear otra: solo puede haber una vigente.
-    session.flush()
+    session.execute(
+        update(AsignacionIncidencia)
+        .where(
+            AsignacionIncidencia.incidencia_id == ended.c.id,
+            AsignacionIncidencia.estado == EstadoAsignacion.VIGENTE,
+        )
+        .values(
+            estado=EstadoAsignacion.FINALIZADA,
+            fecha_fin=ended.c.fecha,
+            motivo_fin=motivo,
+        ),
+        execution_options=SYNCHRONIZED,
+    )
 
 
 def pending_transfer(session: Session, incident: Incidencia) -> DerivacionIncidencia | None:
@@ -69,114 +106,149 @@ def pending_transfer(session: Session, incident: Incidencia) -> DerivacionIncide
     )
 
 
-def cancel_pending_transfer(
-    session: Session, incident: Incidencia, usuario_id: int | None = None
-) -> bool:
-    """Si hay una derivación sin responder, la cancela y avisa a los dos técnicos."""
-    transfer = pending_transfer(session, incident)
-    if transfer is None:
-        return False
-    transfer.estado = EstadoDerivacion.CANCELADA
-    transfer.fecha_respuesta = current_time(session)
-    note(
-        session,
-        incident.id,
-        Evento.DERIVACION_CANCELADA,
-        usuario_id,
-        origen_id=transfer.origen_usuario_id,
-        destino_id=transfer.destino_usuario_id,
+def cancel_pending_transfers(
+    session: Session, incidents: Collection[Incidencia], usuario_id: int | None = None
+) -> None:
+    """Si hay derivaciones sin responder, las cancela y avisa a sus dos técnicos."""
+    query = (
+        select(DerivacionIncidencia)
+        .where(
+            these(incidents, DerivacionIncidencia.incidencia_id),
+            DerivacionIncidencia.estado == EstadoDerivacion.PENDIENTE,
+        )
+        .order_by(DerivacionIncidencia.incidencia_id)
     )
-    notify(
-        session,
-        Aviso.DERIVACION_CANCELADA,
-        [transfer.origen_usuario_id, transfer.destino_usuario_id],
-        incidencia_id=incident.id,
-        except_for={usuario_id},
-    )
-    return True
+    transfers = session.scalars(query).all()
+    now = current_time(session) if transfers else None
+    for transfer in transfers:
+        transfer.estado = EstadoDerivacion.CANCELADA
+        transfer.fecha_respuesta = now
+        note(
+            session,
+            transfer.incidencia_id,
+            Evento.DERIVACION_CANCELADA,
+            usuario_id,
+            origen_id=transfer.origen_usuario_id,
+            destino_id=transfer.destino_usuario_id,
+        )
+        notify(
+            session,
+            Aviso.DERIVACION_CANCELADA,
+            [transfer.origen_usuario_id, transfer.destino_usuario_id],
+            incidencia_id=transfer.incidencia_id,
+            except_for={usuario_id},
+        )
 
 
 def request_attention(
     session: Session,
-    incident: Incidencia,
+    incidents: Collection[Incidencia],
     origen: OrigenSolicitud,
     usuario_id: int | None = None,
 ) -> None:
-    """Pide un técnico: la deja en la bandeja y avisa al equipo de soporte.
+    """Pide un técnico: las deja en la bandeja y avisa al equipo de soporte.
 
-    La que devuelve el sistema no tiene solicitante.
+    Las que devuelve el sistema no tienen solicitante.
     """
-    session.add(
-        SolicitudAtencion(
-            incidencia_id=incident.id,
-            empresa_proveedora_id=incident.empresa_proveedora_id,
-            solicitada_por_usuario_id=usuario_id,
-            origen=origen,
-        )
-    )
-    note(session, incident.id, Evento.ATENCION_SOLICITADA, usuario_id, origen=origen)
-    notify(
+    add_for_each(
         session,
-        Aviso.INCIDENCIA_EN_BANDEJA,
-        support_team(incident.empresa_proveedora_id),
-        incidencia_id=incident.id,
+        incidents,
+        SolicitudAtencion,
+        incidencia_id=Incidencia.id,
+        empresa_proveedora_id=Incidencia.empresa_proveedora_id,
+        solicitada_por_usuario_id=usuario_id,
+        origen=origen,
     )
+    detalle = {"origen": origen}
+    note_all(session, incidents, Evento.ATENCION_SOLICITADA, usuario_id, detalle)
+    team = support_team(next(iter(incidents)).empresa_proveedora_id)
+    notify_team(session, Aviso.INCIDENCIA_EN_BANDEJA, team, incidents)
 
 
-def open_again(incident: Incidencia, technician_id: int | None) -> None:
-    """Sin cierre, resolución ni plazos. El historial conserva lo anterior."""
-    incident.estado = (
-        EstadoIncidencia.ABIERTA
-        if technician_id is None
-        else EstadoIncidencia.EN_ATENCION
+def open_again(
+    session: Session, incidents: Collection[Incidencia], technician_id: int | None
+) -> None:
+    """Sin cierre, resolución, plazos ni suspensión. El historial guarda lo anterior."""
+    update_all(
+        session,
+        incidents,
+        estado=(
+            EstadoIncidencia.ABIERTA
+            if technician_id is None
+            else EstadoIncidencia.EN_ATENCION
+        ),
+        tecnico_responsable_id=technician_id,
+        espera_respuesta=False,
+        fecha_limite_respuesta=None,
+        fecha_limite_confirmacion=None,
+        fecha_resolucion=None,
+        fecha_suspension=None,
+        fecha_cierre=None,
+        motivo_cierre=None,
     )
-    incident.tecnico_responsable_id = technician_id
-    incident.espera_respuesta = False
-    incident.fecha_limite_respuesta = None
-    incident.fecha_limite_confirmacion = None
-    incident.fecha_resolucion = None
-    incident.fecha_cierre = None
-    incident.motivo_cierre = None
 
 
 def return_to_tray(
-    session: Session, incident: Incidencia, motivo: MotivoFin, when: datetime
+    session: Session, ends: Mapping[Incidencia, datetime], motivo: MotivoFin
 ) -> None:
-    """Retira al responsable. Cualquiera la puede aceptar, con todo su historial."""
-    technician = incident.tecnico_responsable_id
-    finish_assignment(session, incident, motivo, when)
-    cancel_pending_transfer(session, incident)
-    open_again(incident, None)
-    note(
-        session,
-        incident.id,
-        Evento.DEVUELTA_A_BANDEJA,
-        tecnico_id=technician,
-        motivo=motivo,
+    """Retira al responsable. Cualquiera las puede aceptar, con todo su historial."""
+    cancel_pending_transfers(session, ends)
+    # Antes de quitarlo, para anotar quién era.
+    detalle = func.jsonb_build_object(
+        "tecnico_id",
+        Incidencia.tecnico_responsable_id,
+        "motivo",
+        literal(motivo, String),
     )
-    request_attention(session, incident, OrigenSolicitud.DEVOLUCION)
+    note_all(session, ends, Evento.DEVUELTA_A_BANDEJA, None, detalle)
+    open_again(session, ends, None)
+    finish_assignments(session, ends, motivo)
+    request_attention(session, ends, OrigenSolicitud.DEVOLUCION)
 
 
 # --- Plazos ---
 
 
-def apply_deadline(
-    session: Session, incident: Incidencia, now: datetime | None = None
+def apply_deadlines(
+    session: Session, incidents: Collection[Incidencia], now: datetime | None = None
 ) -> bool:
-    """Si su plazo venció, lo aplica. La incidencia y su cliente ya están reservados."""
+    """Aplica los plazos vencidos y dice si había alguno.
+
+    Las incidencias ya están reservadas. Una suspendida no tiene plazos.
+    """
     now = now or current_time(session)
-    if incident.fecha_suspension is not None or not session.scalar(
-        select(Ruc.estado).where(Ruc.id == incident.ruc_id)
-    ):
+    unconfirmed = _expired(incidents, "fecha_limite_confirmacion", now)
+    unanswered = _expired(incidents, "fecha_limite_respuesta", now)
+    if not (unconfirmed or unanswered):
         return False
-    confirm, answer = incident.fecha_limite_confirmacion, incident.fecha_limite_respuesta
-    if confirm is not None and confirm <= now:
+    rucs = {incident.ruc_id for incident in [*unconfirmed, *unanswered]}
+    query = select(Ruc.id).where(one_of(Ruc.id, rucs), Ruc.estado)
+    active = set(session.scalars(query))
+    unconfirmed = {i: end for i, end in unconfirmed.items() if i.ruc_id in active}
+    unanswered = {i: end for i, end in unanswered.items() if i.ruc_id in active}
+    if unconfirmed:
+        _close_unconfirmed(session, unconfirmed)
+    if unanswered:
+        return_to_tray(session, unanswered, MotivoFin.SIN_RESPUESTA)
+    return bool(unconfirmed or unanswered)
+
+
+def _expired(
+    incidents: Collection[Incidencia], column: str, now: datetime
+) -> dict[Incidencia, datetime]:
+    limits = {incident: getattr(incident, column) for incident in incidents}
+    return {i: limit for i, limit in limits.items() if limit and limit <= now}
+
+
+def _close_unconfirmed(session: Session, ends: Mapping[Incidencia, datetime]) -> None:
+    for incident, limit in ends.items():
         incident.estado = EstadoIncidencia.CERRADA
         incident.motivo_cierre = MotivoCierre.FALTA_DE_CONFIRMACION
         # Se cerró al vencer, aunque se anote después.
-        incident.fecha_cierre = confirm
+        incident.fecha_cierre = limit
         incident.fecha_limite_confirmacion = None
-        finish_assignment(session, incident, MotivoFin.CIERRE, confirm)
+    finish_assignments(session, ends, MotivoFin.CIERRE)
+    for incident in ends:
         note(session, incident.id, Evento.CERRADA_SIN_CONFIRMAR)
         notify(
             session,
@@ -188,11 +260,6 @@ def apply_deadline(
             ],
             incidencia_id=incident.id,
         )
-        return True
-    if answer is not None and answer <= now:
-        return_to_tray(session, incident, MotivoFin.SIN_RESPUESTA, answer)
-        return True
-    return False
 
 
 def _overdue(
@@ -303,7 +370,7 @@ def _process(
                 .execution_options(populate_existing=True)
             ).one()
             limit_wait()
-            applied = active and apply_deadline(session, incident)
+            applied = active and apply_deadlines(session, [incident])
             session.commit()
             return bool(applied)
         except Exception:

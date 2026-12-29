@@ -42,7 +42,7 @@ def _technicians(world, actor):
     return provider.actors[TECNICO], provider.accounts[TECNICO]
 
 
-def _settle(db, id, *, responsible):
+def settle(db, id, *, responsible):
     """Termina todo lo pendiente y la deja en atención o, sin responsable, abierta."""
     for query in (
         "UPDATE solicitud_atencion SET estado = 'ATENDIDA',"
@@ -98,7 +98,7 @@ def prepare(world, db, actor, path, id):
     waiting = step in ("accept", "attention-request") or step.startswith("assignment")
     received = step in ("transfer/accept", "transfer/reject")
     responsible = other if received else technician
-    _settle(db, id, responsible=None if waiting else responsible)
+    settle(db, id, responsible=None if waiting else responsible)
     if waiting and step != "attention-request":
         _add(db, "solicitud_atencion", origen="DEVOLUCION", **common)
     if step in ("assignment/cancel", "assignment/reject"):
@@ -164,7 +164,7 @@ def close_unconfirmed(db, id):
 
 def restore(world, db, actor, id):
     """Como en el escenario: la atiende el técnico que actúa."""
-    _settle(db, id, responsible=_technicians(world, actor)[0])
+    settle(db, id, responsible=_technicians(world, actor)[0])
 
 
 def check(world, actor, path, id, body, before, after, changed, edited):

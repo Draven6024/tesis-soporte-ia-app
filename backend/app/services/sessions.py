@@ -35,8 +35,9 @@ from app.core.tokens import (
 )
 from app.models import SesionUsuario, Usuario
 from app.services.audit import Accion, record_activity
+from app.services.batches import one_of
 from app.services.permissions import Access, AccessDenied, active_user, provider_of
-from app.services.reservations import reserved
+from app.services.reservations import lock_all, reserved
 
 MAX_DURATION = timedelta(days=30)
 INACTIVITY_LIMIT = timedelta(hours=2)
@@ -544,37 +545,17 @@ def close_sessions_of(
 ) -> int:
     """Como close_all_sessions(), para varias personas y dentro de un plazo."""
     lock_sessions_of(session, usuario_ids, limit_wait)
-    return _close(session, motivo, SesionUsuario.usuario_id.in_(usuario_ids))
+    return _close(session, motivo, one_of(SesionUsuario.usuario_id, usuario_ids))
 
 
 def lock_sessions_of(
     session: Session, usuario_ids: list[int], limit_wait: Callable[[], None]
 ) -> None:
     """Reserva a esas personas y sus sesiones abiertas: cerrarlas ya no hará esperar."""
-    _lock_all(session, Usuario.id, Usuario.id.in_(usuario_ids), limit_wait)
+    lock_all(session, Usuario.id, one_of(Usuario.id, usuario_ids), limit_wait)
     # Con las personas reservadas, ya no se pueden abrir más sesiones.
     still_open = and_(
-        SesionUsuario.usuario_id.in_(usuario_ids),
+        one_of(SesionUsuario.usuario_id, usuario_ids),
         SesionUsuario.fecha_revocacion.is_(None),
     )
-    _lock_all(session, SesionUsuario.id, still_open, limit_wait)
-
-
-def _lock_all(
-    session: Session, id_column, condition, limit_wait: Callable[[], None]
-) -> None:
-    """Reserva todas esas filas sin superar el plazo.
-
-    PostgreSQL aplica el límite a cada fila, no al total. Por eso se reservan primero, de
-    una vez, las que están libres, y después se espera a las demás de una en una.
-    """
-    query = select(id_column).where(condition).order_by(id_column)
-    free = set(session.scalars(query.with_for_update(key_share=True, skip_locked=True)))
-    for id in session.scalars(query).all():
-        if id not in free:
-            limit_wait()
-            session.execute(
-                select(id_column)
-                .where(id_column == id)
-                .with_for_update(key_share=True)
-            )
+    lock_all(session, SesionUsuario.id, still_open, limit_wait)

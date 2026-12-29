@@ -22,7 +22,7 @@ from app.services.permissions import (
     lock_for_change,
     require_permission,
 )
-from app.services.reservations import reserved
+from app.services.reservations import WaitLimit, reserved
 from app.services.sessions import CurrentSession, ensure_current
 
 # Segundos que se espera, como máximo, a que termine otro cambio del mismo cliente.
@@ -80,7 +80,7 @@ class Change:
     access: Access
     # None si no se actúa sobre un cliente concreto.
     client: ClienteEmpresarial | None
-    limit_wait: Callable[[], None]
+    limit_wait: WaitLimit
 
     def save(self) -> None:
         save(self.session, self.limit_wait)
@@ -116,7 +116,7 @@ def saving(
     actor: CurrentSession,
     turn: Hashable,
     until: float | None = None,
-) -> Iterator[Callable[[], None]]:
+) -> Iterator[WaitLimit]:
     """Espera turno y, al terminar, lo confirma todo junto, o nada.
 
     Quien llama comprueba el acceso antes, para no ocupar turnos ajenos, y otra vez

@@ -28,8 +28,8 @@ from app.services.changes import InactiveRecord
 from app.services.deadlines import (
     TO_ANSWER,
     TO_CONFIRM,
-    cancel_pending_transfer,
-    finish_assignment,
+    cancel_pending_transfers,
+    finish_assignments,
     open_again,
     request_attention,
     return_to_tray,
@@ -99,7 +99,7 @@ def resolve_incident(
             raise NotInAttention
         if incident.espera_respuesta:
             raise AnswerFirst
-        cancel_pending_transfer(session, incident, case.access.usuario_id)
+        cancel_pending_transfers(session, [incident], case.access.usuario_id)
         incident.estado = EstadoIncidencia.RESUELTA
         incident.fecha_resolucion = case.now
         incident.fecha_limite_confirmacion = incident.fecha_resolucion + TO_CONFIRM
@@ -152,7 +152,7 @@ def confirm_incident(
         incident.motivo_cierre = MotivoCierre.CONFIRMADA
         incident.fecha_cierre = now
         incident.fecha_limite_confirmacion = None
-        finish_assignment(session, incident, MotivoFin.CIERRE, now)
+        finish_assignments(session, {incident: now}, MotivoFin.CIERRE)
         rating = EvaluacionIncidencia(
             incidencia_id=incident.id,
             empresa_proveedora_id=incident.empresa_proveedora_id,
@@ -223,7 +223,7 @@ def continue_incident(
         case.note(Evento.PROBLEMA_CONTINUA)
         technician = incident.tecnico_responsable_id
         if _is_active(session, technician):
-            open_again(incident, technician)
+            open_again(session, [incident], technician)
             notify(
                 session,
                 Aviso.PROBLEMA_CONTINUA,
@@ -232,10 +232,7 @@ def continue_incident(
             )
         else:
             return_to_tray(
-                session,
-                incident,
-                MotivoFin.TECNICO_DESACTIVADO,
-                case.now,
+                session, {incident: case.now}, MotivoFin.TECNICO_DESACTIVADO
             )
         return view_of(case, incident)
 
@@ -266,11 +263,11 @@ def reopen_incident(
         technician = incident.tecnico_responsable_id
         if not _is_active(session, technician):
             technician = None
-        open_again(incident, technician)
+        open_again(session, [incident], technician)
         case.note(Evento.REABIERTA)
         if technician is None:
             request_attention(
-                session, incident, OrigenSolicitud.REAPERTURA, case.access.usuario_id
+                session, [incident], OrigenSolicitud.REAPERTURA, case.access.usuario_id
             )
             return view_of(case, incident)
         now = case.now

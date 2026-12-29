@@ -1,5 +1,6 @@
 """Herramientas para probar conversaciones e incidencias por HTTP. Datos ficticios."""
 
+from collections import Counter
 from uuid import uuid4
 
 from integrity_tools import insert
@@ -94,6 +95,44 @@ def check_finished(db, assignment, motivo, when):
     assert not [a for a in others if a.estado in ("PENDIENTE", "VIGENTE")]
 
 
+def check_consistent(db):
+    """Lo que siempre debe cumplirse, termine como termine cada operación."""
+    active = {
+        table: {found.id for found in rows(db, table, estado=True)}
+        for table in ("cliente_empresarial", "ruc", "usuario")
+    }
+    waiting = Counter(
+        r.incidencia_id for r in rows(db, "solicitud_atencion", estado="PENDIENTE")
+    )
+    responsible, reserved, offered = {}, {}, {}
+    for a in rows(db, "asignacion_incidencia", estado="VIGENTE"):
+        responsible.setdefault(a.incidencia_id, []).append(a.tecnico_usuario_id)
+    for a in rows(db, "asignacion_incidencia", estado="PENDIENTE"):
+        reserved[a.incidencia_id] = a.tecnico_usuario_id
+    for d in rows(db, "derivacion_incidencia", estado="PENDIENTE"):
+        offered[d.incidencia_id] = d.destino_usuario_id
+        assert responsible[d.incidencia_id] == [d.origen_usuario_id], d
+    for i in rows(db, "incidencia"):
+        usable = (
+            i.cliente_empresarial_id in active["cliente_empresarial"]
+            and i.ruc_id in active["ruc"]
+        )
+        # Suspendida si su RUC o su empresa están inactivos, salvo que esté cerrada.
+        expected = i.estado != "CERRADA" and not usable
+        assert (i.fecha_suspension is not None) == expected, i
+        # O espera a un técnico, o tiene uno solo; cerrada, ninguna de las dos cosas.
+        assert waiting[i.id] == (i.estado == "ABIERTA"), i
+        attended = i.estado in ("EN_ATENCION", "RESUELTA")
+        current = [i.tecnico_responsable_id] if attended else []
+        assert responsible.get(i.id, []) == current, i
+        assert i.id not in reserved or i.estado == "ABIERTA", i
+        assert i.id not in offered or i.estado == "EN_ATENCION", i
+        if i.estado == "EN_ATENCION" and usable:
+            assert i.tecnico_responsable_id in active["usuario"], i
+    # Nadie inactivo tiene algo por responder.
+    assert {*reserved.values(), *offered.values()} <= active["usuario"]
+
+
 def notices(db, incident_id):
     """A quién se avisó de esa incidencia, y de qué."""
     return sorted(
@@ -159,11 +198,12 @@ def fill(db, org, kind, count, limit="interval '1 hour'", *, assigned=False):
     """Crea muchas incidencias del trabajador de esa empresa.
 
     limit es su plazo respecto de ahora. Las vencidas tienen también la asignación de su
-    técnico, que se termina al aplicar el plazo; con assigned, todas las no cerradas.
+    técnico, que se termina al aplicar el plazo; con assigned, todas las que lo tienen.
     """
     db.rollback()
     # Resueltas hace 48 horas menos lo que les queda; reabiertas, hace 2 horas menos.
     values = {
+        "ABIERTA": "'ABIERTA', false, NULL, NULL, NULL, NULL, NULL",
         "RESUELTA": "'RESUELTA', false, t - interval '48 hours', t, NULL, NULL, NULL",
         "REABIERTA": "'EN_ATENCION', true, NULL, NULL, t, NULL, NULL",
         "CERRADA": "'CERRADA', false, t - interval '50 hours', NULL, NULL,"
@@ -187,9 +227,18 @@ def fill(db, org, kind, count, limit="interval '1 hour'", *, assigned=False):
             "conversation": conversation_of(db, org[Rol.TRABAJADOR]),
             "ruc": org["ruc"],
             "worker": org[Rol.TRABAJADOR],
-            "technician": org[Rol.TECNICO],
+            "technician": None if kind == "ABIERTA" else org[Rol.TECNICO],
             "count": count,
         },
+    )
+    db.execute(
+        text(
+            "INSERT INTO solicitud_atencion (incidencia_id, empresa_proveedora_id,"
+            " solicitada_por_usuario_id, origen)"
+            " SELECT id, empresa_proveedora_id, creado_por_usuario_id, 'REPORTE'"
+            " FROM incidencia i WHERE estado = 'ABIERTA' AND NOT EXISTS"
+            " (SELECT FROM solicitud_atencion WHERE incidencia_id = i.id)"
+        )
     )
     db.execute(
         text(
@@ -198,7 +247,7 @@ def fill(db, org, kind, count, limit="interval '1 hour'", *, assigned=False):
             " fecha_creacion, fecha_inicio)"
             " SELECT id, empresa_proveedora_id, tecnico_responsable_id, 'BANDEJA',"
             " 'VIGENTE', fecha_creacion, fecha_creacion FROM incidencia i"
-            " WHERE estado <> 'CERRADA' AND (:all"
+            " WHERE estado NOT IN ('ABIERTA', 'CERRADA') AND (:all"
             " OR least(fecha_limite_confirmacion, fecha_limite_respuesta) < now())"
             " AND NOT EXISTS (SELECT FROM asignacion_incidencia"
             " WHERE incidencia_id = i.id)"

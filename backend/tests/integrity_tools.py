@@ -242,10 +242,11 @@ _STATES = text(
 )
 
 
-def wait_until_blocked(engine, name, operation=None):
+def wait_until_blocked(engine, name, operation=None, count=1):
     """Espera a que la conexión con ese nombre se detenga en un bloqueo.
 
-    Si operation, el Future que la ejecuta, termina antes, muestra cómo terminó.
+    Si operation, el Future que la ejecuta, termina antes, muestra cómo terminó. count
+    dice cuántas deben estar detenidas, si varias tienen el mismo nombre.
     """
     query = text(
         "SELECT count(*) FROM pg_stat_activity"
@@ -253,7 +254,7 @@ def wait_until_blocked(engine, name, operation=None):
     )
     deadline = time.monotonic() + 30
     with engine.connect() as monitor:
-        while not monitor.scalar(query, {"name": name}):
+        while monitor.scalar(query, {"name": name}) < count:
             monitor.rollback()
             if operation is not None and operation.done():
                 raise AssertionError(f"{name} no esperó: {operation.result()!r}")

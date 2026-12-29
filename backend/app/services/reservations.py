@@ -84,18 +84,19 @@ def limited(session: Session, until: float) -> Iterator[None]:
     consulta se fija el tiempo que queda: así, varias esperas seguidas comparten el mismo
     límite. Al terminar lo deja como estaba, y lo que se consulte después no depende de él.
 
-    Una confirmación solo empieza si queda tiempo. Una vez empezada, no se interrumpe:
-    puede acabar después de esa hora.
+    Una confirmación solo empieza si queda tiempo. Una vez empezada, este límite no la
+    interrumpe: puede acabar después de esa hora.
 
     PostgreSQL da el mismo aviso cuando una consulta agota este límite y cuando la cancela
     otra causa. Se distinguen por la hora en que se anota el fallo: antes del límite, es
-    un error real; después, se toma por una espera agotada. Con el procesador saturado,
-    una cancelación de otra causa puede anotarse tarde y verse así: no se guardó nada y
-    se puede repetir. Al confirmar, siempre es un error real.
+    un error real; desde ese instante, una espera agotada. Con el procesador saturado,
+    una cancelación de otra causa puede anotarse tarde y verse así: no se guardó nada de
+    lo pedido y se puede repetir. Al confirmar, siempre es un error real.
     """
     name = "statement_timeout"
     watched: list[Connection] = []
-    # Cuándo se anotó el último fallo: antes de deshacer, que también tarda.
+    # Cuándo se anotó el último fallo: antes de deshacer, que también tarda. Si no hubo
+    # que deshacer nada, se toma la hora en que llega el error.
     failed_at: list[float] = []
 
     def check_time() -> float:
@@ -156,10 +157,46 @@ def limited(session: Session, until: float) -> Iterator[None]:
                 event.remove(connection, "rollback", note_failure)
 
 
+class WaitLimit:
+    """Limita la siguiente espera al tiempo que quede. Se llama antes de cada bloqueo."""
+
+    def __init__(self, session: Session, deadline: float):
+        self._session, self._deadline = session, deadline
+        self._paused_at: float | None = None
+
+    def __call__(self) -> None:
+        now = monotonic()
+        if self._paused_at is not None:
+            self._deadline += now - self._paused_at
+            self._paused_at = None
+        remaining = self._deadline - now
+        if remaining <= 0:
+            raise AccountBusy
+        # Al menos 1: para PostgreSQL, 0 sería esperar sin límite.
+        self._set(max(1, int(remaining * 1000)))
+
+    def pause(self) -> None:
+        """Hasta la siguiente llamada el tiempo no cuenta, y no se espera a nadie.
+
+        Para cambiar miles de filas ya reservadas. Trabajar no es esperar: si contara,
+        los cambios más grandes se rechazarían siempre, por mucho que se repitieran. A
+        cambio, si algo estuviera ocupado se rechaza en vez de esperar sin contarlo.
+        """
+        self()
+        # Lo mínimo que admite PostgreSQL: 0 sería esperar sin límite.
+        self._set(1)
+        self._paused_at = monotonic()
+
+    def _set(self, milliseconds: int) -> None:
+        self._session.execute(
+            select(func.set_config("lock_timeout", f"{milliseconds}ms", True))
+        )
+
+
 @contextmanager
 def reserved(
     session: Session, resource: Hashable, seconds: float
-) -> Iterator[Callable[[], None]]:
+) -> Iterator[WaitLimit]:
     """Da acceso a una cuenta, una sesión u otro dato; si no puede a tiempo, AccountBusy.
 
     El plazo es uno solo para el turno, la conexión y los bloqueos. Entrega una función
@@ -170,17 +207,7 @@ def reserved(
     turno no sustituye al bloqueo de la fila, porque puede haber otros procesos.
     """
     deadline = monotonic() + seconds
-
-    def limit_wait() -> None:
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            raise AccountBusy
-        # Al menos 1: para PostgreSQL, 0 sería esperar sin límite.
-        milliseconds = max(1, int(remaining * 1000))
-        session.execute(
-            select(func.set_config("lock_timeout", f"{milliseconds}ms", True))
-        )
-
+    limit_wait = WaitLimit(session, deadline)
     with _in_turn(resource, seconds):
         try:
             with connection_deadline(deadline):
@@ -196,3 +223,29 @@ def reserved(
             if isinstance(error.orig, LockNotAvailable | DeadlockDetected):
                 raise AccountBusy from None
             raise
+
+
+def lock_all(
+    session: Session,
+    id_column,
+    condition,
+    limit_wait: Callable[[], None],
+    *,
+    read: bool = False,
+) -> None:
+    """Reserva todas esas filas sin superar el plazo. Con read, otros pueden leerlas.
+
+    PostgreSQL aplica el límite a cada fila, no al total. Por eso se reservan primero, de
+    una vez, las que están libres, y después se espera a las demás de una en una.
+    """
+    mode = {"read": True} if read else {"key_share": True}
+    query = select(id_column).where(condition).order_by(id_column)
+    free = set(session.scalars(query.with_for_update(skip_locked=True, **mode)))
+    for id in session.scalars(query).all():
+        if id not in free:
+            limit_wait()
+            session.execute(
+                select(id_column).where(id_column == id).with_for_update(**mode)
+            )
+    # Lo que se acaba de esperar ya no está disponible para lo que venga después.
+    limit_wait()

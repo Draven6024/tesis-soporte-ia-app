@@ -8,10 +8,11 @@ from collections.abc import Collection, Iterable
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import Select, func, select, update
+from sqlalchemy import Select, func, insert, literal, select, update
 from sqlalchemy.orm import Session
 
-from app.models import Notificacion, Rol, Usuario
+from app.models import Incidencia, Notificacion, Rol, Usuario
+from app.services.batches import these
 from app.services.changes import saving
 from app.services.permissions import (
     AccessDenied,
@@ -48,6 +49,11 @@ class Aviso(StrEnum):
     INCIDENCIA_REABIERTA = "INCIDENCIA_REABIERTA"
     # Pasaron 48 horas: a los tres.
     INCIDENCIA_CERRADA_SIN_CONFIRMAR = "INCIDENCIA_CERRADA_SIN_CONFIRMAR"
+    # Se desactivó a su técnico mientras la atendía: a los administradores.
+    TECNICO_DESACTIVADO = "TECNICO_DESACTIVADO"
+    # A los jefes, a los trabajadores de ese RUC y a los técnicos afectados.
+    RUC_DESACTIVADO = "RUC_DESACTIVADO"
+    RUC_REACTIVADO = "RUC_REACTIVADO"
 
 
 # --- Crear ---
@@ -95,6 +101,24 @@ def notify(
             **date,
         )
         for id in sorted(set(ids).difference(except_for))
+    )
+
+
+def notify_team(
+    session: Session, tipo: Aviso, team: Select, incidents: Collection[Incidencia]
+) -> None:
+    """Avisa de cada incidencia a todo ese personal, con una sola consulta.
+
+    Son tantos avisos como incidencias por personas: los crea PostgreSQL.
+    """
+    session.execute(
+        insert(Notificacion).from_select(
+            ["usuario_id", "tipo", "incidencia_id"],
+            select(Usuario.id, literal(tipo), Incidencia.id)
+            .join(Incidencia, these(incidents))
+            .where(Usuario.id.in_(team))
+            .order_by(Incidencia.id, Usuario.id),
+        )
     )
 
 

@@ -35,6 +35,7 @@ from app.services.permissions import (
 )
 from app.services.recovery import MotivoEnlace, close_access
 from app.services.sessions import CurrentSession, MotivoRevocacion
+from app.services.suspension import restore, suspend
 
 # Lo que declara el responsable al corregir un número de RUC. El sistema no puede
 # comprobarlo: queda en la auditoría como declaración suya.
@@ -372,7 +373,8 @@ def change_client_state(
     """Suspende o reactiva a un cliente.
 
     Al suspenderlo se cierran todas las sesiones de sus usuarios y se revocan sus
-    enlaces. Sus cuentas, RUC y direcciones conservan su estado.
+    enlaces. Sus cuentas, RUC y direcciones conservan su estado. Sus incidencias se
+    suspenden y se recuperan con él.
     """
     with change(
         session,
@@ -383,8 +385,12 @@ def change_client_state(
     ) as current:
         client = current.client
         if client.estado != activo:
-            client.estado = activo
             if not activo:
+                suspend(current)
+            client.estado = activo
+            if activo:
+                restore(current)
+            else:
                 users = select(Usuario.id).filter_by(cliente_empresarial_id=client.id)
                 close_access(
                     current,
@@ -407,7 +413,7 @@ def change_ruc_state(
     activo: bool,
     confirma_ultimo_ruc: bool = False,
 ) -> Ruc:
-    """Desactiva o reactiva un RUC, y con él sus direcciones."""
+    """Desactiva o reactiva un RUC, y con él sus direcciones y sus incidencias."""
     client_id = _client_of_ruc(session, ruc_id)
     permiso = Permiso.RUC_CAMBIAR_ESTADO
     with change(session, actor, permiso, client_id) as current:
@@ -420,7 +426,10 @@ def change_ruc_state(
                 )
                 if not confirma_ultimo_ruc and session.scalar(others.limit(1)) is None:
                     raise LastRucNotConfirmed
+                suspend(current, ruc_id)
             ruc.estado = activo
+            if activo:
+                restore(current, ruc_id)
             current.record(
                 Accion.RUC_REACTIVADO if activo else Accion.RUC_DESACTIVADO, ruc
             )

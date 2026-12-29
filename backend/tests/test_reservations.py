@@ -106,6 +106,32 @@ def test_the_time_limit_is_shared_by_every_lock(migrated_engine):
         assert lock_timeout(session) == 0
 
 
+def test_only_waiting_uses_up_the_limit(migrated_engine, monkeypatch):
+    """En las pausas el tiempo no cuenta, pero el límite tampoco empieza de nuevo."""
+    now = [1000.0]
+    monkeypatch.setattr(reservations, "monotonic", lambda: now[0])
+    with Session(migrated_engine) as session, reserved(session, "a", 2) as limit_wait:
+        now[0] += 0.5
+        limit_wait.pause()
+        # Mientras tanto no se espera a nadie: es lo mínimo que admite PostgreSQL.
+        assert lock_timeout(session) == 1
+        now[0] += 60
+        limit_wait.pause()
+        now[0] += 60
+        limit_wait()
+        assert lock_timeout(session) == 1500
+        now[0] += 1
+        limit_wait.pause()
+        assert lock_timeout(session) == 1
+        now[0] += 60
+        limit_wait()
+        assert lock_timeout(session) == 500
+        now[0] += 0.5
+        for wait in (limit_wait, limit_wait.pause):
+            with pytest.raises(AccountBusy):
+                wait()
+
+
 def test_other_operations_keep_the_usual_wait(migrated_engine):
     """También comprueba que esta versión de SQLAlchemy respeta el plazo."""
     pool = migrated_engine.pool

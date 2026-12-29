@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Rol, TokenRecuperacion, Usuario
 from app.services.audit import Accion, record_activity
+from app.services.batches import one_of
 from app.services.changes import Change
 from app.services.permissions import (
     AccessDenied,
@@ -214,7 +215,7 @@ def revoke_links(
     pending = session.scalars(
         select(TokenRecuperacion)
         .where(
-            TokenRecuperacion.usuario_id.in_(usuario_ids),
+            one_of(TokenRecuperacion.usuario_id, usuario_ids),
             TokenRecuperacion.fecha_uso.is_(None),
             TokenRecuperacion.fecha_revocacion.is_(None),
             TokenRecuperacion.fecha_expiracion > func.clock_timestamp(),

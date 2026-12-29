@@ -469,7 +469,7 @@ def _report(
                 incidencia_id=incident.id,
             )
         request_attention(
-            session, incident, OrigenSolicitud.REPORTE, access.usuario_id
+            session, [incident], OrigenSolicitud.REPORTE, access.usuario_id
         )
         return view_of(case, incident)
 

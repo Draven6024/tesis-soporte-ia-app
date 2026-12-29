@@ -58,8 +58,8 @@ from app.services.cases import (
 )
 from app.services.changes import InactiveRecord
 from app.services.deadlines import (
-    cancel_pending_transfer,
-    finish_assignment,
+    cancel_pending_transfers,
+    finish_assignments,
     pending_transfer,
     request_attention,
 )
@@ -310,7 +310,7 @@ def ask_for_technician(
             raise AwaitingConfirmation
         if incident.estado == EstadoIncidencia.ABIERTA and not _request(case):
             request_attention(
-                session, incident, OrigenSolicitud.CLIENTE, case.access.usuario_id
+                session, [incident], OrigenSolicitud.CLIENTE, case.access.usuario_id
             )
         return view_of(case, incident)
 
@@ -727,7 +727,7 @@ def accept_transfer(
     """La responsabilidad pasa a quien acepta. El anterior pierde el acceso."""
     with _answering_transfer(session, actor, incident_id, transfer_id) as found:
         case, transfer = found
-        finish_assignment(session, case.incident, MotivoFin.DERIVACION, case.now)
+        finish_assignments(session, {case.incident: case.now}, MotivoFin.DERIVACION)
         _answer_transfer(case, transfer, EstadoDerivacion.ACEPTADA)
         _start(case, case.now, OrigenAsignacion.DERIVACION)
         _tell_transfer(case, transfer, Aviso.DERIVACION_ACEPTADA)
@@ -764,7 +764,7 @@ def cancel_transfer(
     ) as case:
         case.require_open()
         _pending_transfer(case, transfer_id)
-        cancel_pending_transfer(session, case.incident, case.access.usuario_id)
+        cancel_pending_transfers(session, [case.incident], case.access.usuario_id)
         return view_of(case, case.incident)
 
 

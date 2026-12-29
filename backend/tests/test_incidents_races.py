@@ -6,7 +6,15 @@ from uuid import uuid4
 
 import pytest
 from api_tools import MOVIL, acting_as, code, everything, in_progress, update
-from incident_tools import PROBLEM, conversation_of, envelope, give, reported, rows
+from incident_tools import (
+    PROBLEM,
+    check_consistent,
+    conversation_of,
+    envelope,
+    give,
+    reported,
+    rows,
+)
 from integrity_tools import at_the_same_time, email, insert
 from sqlalchemy import Engine, event, text
 from sqlalchemy.exc import OperationalError
@@ -126,6 +134,8 @@ def test_reporting_and_deactivating_at_once(
     if first == "reportar":
         at_the_same_time(migrated_engine, lambda s: in_progress(s, action), deactivate)
         assert len(rows(db, "incidencia")) == 1
+        # Si se desactivó su RUC o su empresa, queda suspendida.
+        check_consistent(db)
         return
     (result,) = at_the_same_time(
         migrated_engine, lambda s: in_progress(s, deactivate), refused(action)

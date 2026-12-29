@@ -29,7 +29,7 @@ from app.models import (
 from app.models.incidents import EstadoIncidencia
 from app.services import changes
 from app.services.changes import InactiveRecord, save, saving
-from app.services.deadlines import apply_deadline, current_time
+from app.services.deadlines import apply_deadlines, current_time
 from app.services.history import Evento, note
 from app.services.permissions import (
     Access,
@@ -346,7 +346,7 @@ def open_incident(
     with saving(session, actor, ("conversacion", conversation_id)) as limit_wait:
         access, conversation, incident = reserve(limit_wait)
         now = current_time(session)
-        while apply_deadline(session, incident, now):
+        while apply_deadlines(session, [incident], now):
             session.commit()
             with within(until):
                 session.connection()

@@ -200,7 +200,10 @@ def change_client(
 def deactivate_client(
     id: RecordId, current: CurrentUser, session: DatabaseSession
 ) -> ClientResponse:
-    """Suspende a un cliente y cierra las sesiones de todos sus usuarios."""
+    """Suspende a un cliente y cierra las sesiones de todos sus usuarios.
+
+    Sus incidencias no cerradas quedan suspendidas: se pueden consultar, sin plazos.
+    """
     client = service.change_client_state(
         session, current, id, activo=False
     )
@@ -211,7 +214,11 @@ def deactivate_client(
 def reactivate_client(
     id: RecordId, current: CurrentUser, session: DatabaseSession
 ) -> ClientResponse:
-    """Reactiva a un cliente. Sus usuarios deben iniciar sesión de nuevo."""
+    """Reactiva a un cliente. Sus usuarios deben iniciar sesión de nuevo.
+
+    Sus incidencias se recuperan con sus plazos completos, salvo las de un RUC
+    inactivo. Si su técnico ya no está activo, vuelven a la bandeja.
+    """
     client = service.change_client_state(
         session, current, id, activo=True
     )
@@ -282,7 +289,10 @@ def deactivate_ruc(
     session: DatabaseSession,
     data: RucDeactivation | None = None,
 ) -> RucResponse:
-    """Desactiva un RUC y, con él, sus direcciones."""
+    """Desactiva un RUC y, con él, sus direcciones.
+
+    Sus incidencias no cerradas quedan suspendidas: se pueden consultar, sin plazos.
+    """
     ruc = service.change_ruc_state(
         session,
         current,
@@ -297,7 +307,11 @@ def deactivate_ruc(
 def reactivate_ruc(
     id: RecordId, current: CurrentUser, session: DatabaseSession
 ) -> RucResponse:
-    """Reactiva un RUC. Vuelven a estar activas las direcciones que lo estaban."""
+    """Reactiva un RUC. Vuelven a estar activas las direcciones que lo estaban.
+
+    Sus incidencias se recuperan con sus plazos completos. Si su técnico ya no está
+    activo, vuelven a la bandeja.
+    """
     ruc = service.change_ruc_state(
         session, current, id, activo=True
     )

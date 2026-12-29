@@ -9,6 +9,7 @@ from hashlib import sha256
 from uuid import UUID
 
 import attention_effects
+import suspension_effects
 from access_matrix import ADMIN, JEFE, SUCCESS, TECNICO, TRABAJADOR
 from api_tools import add_link, everything, update
 from pydantic import SecretStr
@@ -23,12 +24,15 @@ def table_of(path):
     return TABLES.get(path.split("/")[1], "usuario")
 
 
-def saved(db):
+APART = ("sesion_usuario", "registro_actividad")
+
+
+def saved(db, apart=APART):
     """Las filas de cada tabla, por su id. Las sesiones y la auditoría van aparte."""
     return {
         table: {row.id: row for row in rows}
         for table, rows in everything(db).items()
-        if table not in ("sesion_usuario", "registro_actividad")
+        if table not in apart
     }
 
 
@@ -41,6 +45,47 @@ def differences(before, after):
         if ids:
             found[table] = ids
     return found
+
+
+def check_switched(path, id, me, provider_id, before, after):
+    """Al desactivar o reactivar algo cambia exactamente lo previsto, y nada más."""
+    found = differences(before, after)
+    changed = {table: ids for table, ids in found.items() if table not in APART}
+    suspension_effects.check(
+        table_of(path), path, id, me, provider_id, before, after, changed, _edited
+    )
+
+
+def check_closed(before, after, user_id):
+    """Se cierran las sesiones de esa cuenta desactivada, y ninguna otra cambia."""
+    changed = differences(before, after).get("sesion_usuario", set())
+    before, after = before["sesion_usuario"], after["sesion_usuario"]
+    still_open = {id for id, row in before.items() if row.fecha_revocacion is None}
+    assert changed == {id for id in still_open if before[id].usuario_id == user_id}
+    for id in changed:
+        when = after[id].fecha_revocacion
+        assert when is not None
+        assert _edited(before[id], after[id]) == {
+            "fecha_revocacion": when,
+            "motivo_revocacion": "CUENTA_DESACTIVADA",
+        }
+
+
+def check_noted(before, after, me, provider_id, entries):
+    """La auditoría añade justo eso, en ese orden, y conserva lo anterior."""
+    changed = differences(before, after).get("registro_actividad", set())
+    assert not changed & before["registro_actividad"].keys()
+    noted = [after["registro_actividad"][id] for id in sorted(changed)]
+    for row, (accion, entidad, id, detalle) in zip(noted, entries, strict=True):
+        _is_new(
+            row,
+            empresa_proveedora_id=provider_id,
+            usuario_id=me,
+            accion=accion,
+            entidad=entidad,
+            entidad_id=id,
+            detalle=detalle,
+        )
 
 
 def perform(world, db, device, actor, case, *, company=None, added=None):
@@ -67,6 +112,9 @@ def perform(world, db, device, actor, case, *, company=None, added=None):
     attention = attention_effects.applies(path)
     if attention:
         attention_effects.prepare(world, db, actor, path, id)
+    switched = suspension_effects.applies(path)
+    if switched:
+        suspension_effects.prepare(db, path, id)
 
     before = saved(db)
     method, url, body = world.request(actor, operation, id, company)
@@ -84,6 +132,9 @@ def perform(world, db, device, actor, case, *, company=None, added=None):
             world, actor, path, id, body, before, after, changed, _edited
         )
         attention_effects.restore(world, db, actor, id)
+    elif switched:
+        check_switched(path, id, world.id_of(actor), provider.id, before, after)
+        suspension_effects.restore(db, path, id, before)
     else:
         content = answer.json() if answer.content else None
         me = world.id_of(actor)
@@ -164,8 +215,7 @@ def _check(path, id, body, content, provider, before, after, changed):
             ]
             assert after[table][row].usuario_id == id
         else:
-            states = {"deactivate": {"estado": False}, "reactivate": {"estado": True}}
-            expected = states.get(last) or {
+            expected = {
                 k: v for k, v in body.items() if not k.startswith("confirma_")
             }
             assert (table, row) == (table_of(path), id)

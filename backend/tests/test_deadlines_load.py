@@ -107,7 +107,9 @@ def test_only_what_expired_is_read(migrated_engine, db, org, fill, recent):
     """
     for kind in ("RESUELTA", "REABIERTA", "CERRADA"):
         fill(kind, MANY)
-    db.execute(text("ANALYZE incidencia"))
+    # Las otras dos, porque PostgreSQL pudo analizarlas vacías, entre dos pruebas: al
+    # creer que hay un solo RUC, repite la búsqueda por cada uno.
+    db.execute(text("ANALYZE incidencia, cliente_empresarial, ruc"))
     db.commit()
     fill("RESUELTA", 3, "interval '-1 hour'")
     fill("REABIERTA", 2, "interval '-1 hour'")
