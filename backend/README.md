@@ -1,6 +1,13 @@
 # Backend
 
-API del sistema de soporte técnico, desarrollada con Python y FastAPI. Por ahora incluye la estructura base, la configuración, el endpoint `/health`, la conexión a PostgreSQL, los modelos de organizaciones, usuarios, sesiones, permisos y auditoría con sus migraciones, el tratamiento seguro de contraseñas, la comprobación y el cambio de permisos por rol, la autenticación (inicio de sesión, sesiones, y cambio y recuperación de la contraseña), la gestión de clientes, RUC, direcciones y cuentas, y los scripts que crean la primera proveedora y recuperan el acceso de su administrador.
+API del sistema de soporte técnico, desarrollada con Python y FastAPI. Por ahora incluye:
+
+- **Acceso:** inicio de sesión, sesiones por dispositivo, contraseñas y permisos por rol.
+- **Organizaciones y cuentas:** proveedoras, clientes, RUC, direcciones y usuarios.
+- **Soporte:** conversaciones, incidencias, bandeja de atención, derivaciones, resolución con plazos y avisos.
+- **Programas:** crear la primera proveedora, recuperar el acceso de su administrador y aplicar los plazos vencidos.
+
+Todavía no incluye la inteligencia artificial, los archivos adjuntos ni las aplicaciones web y móvil.
 
 ## Requisitos
 
@@ -226,7 +233,7 @@ Las listas largas se piden por páginas, con `pagina` y `por_pagina` (20 por def
 
 En los cambios (`PATCH`), los campos que no se envían no cambian. Un cliente, un RUC o una dirección inactivos son de solo lectura, incluido lo que contienen, salvo para reactivarlos.
 
-Corregir un número de RUC exige `"confirma_correccion": true`. Quien lo envía declara que el anterior tenía un error y que el RUC sigue siendo de la misma entidad. La declaración queda en la auditoría, con los dos números; el sistema no puede comprobar que sea cierta. Corregir un correo exige `"confirma_identidad": true`, con la misma finalidad, y cierra todas las sesiones de esa persona.
+Corregir un número de RUC exige `"confirma_correccion": true`. Quien lo envía declara que el anterior tenía un error y que el RUC sigue siendo de la misma entidad. La declaración queda en la auditoría, con los dos números; el sistema no puede comprobar que sea cierta. Corregir un correo exige `"confirma_identidad": true`, con la misma finalidad, y cierra todas las sesiones de esa persona. Si el RUC ya tiene incidencias, un técnico necesita además el permiso `RUC_CORREGIR_CON_INCIDENCIAS`, que está deshabilitado mientras el administrador no lo active.
 
 ### Cuentas, desactivación y recuperación
 
@@ -244,9 +251,66 @@ Corregir un número de RUC exige `"confirma_correccion": true`. Quien lo envía 
 - **Un enlace de recuperación** sirve una vez y durante 24 horas. La respuesta contiene su `token`, que no se puede volver a consultar. Quien lo tenga puede fijar la contraseña: entrégalo únicamente a su dueño, después de verificar su identidad.
 - Un enlace nuevo revoca el anterior, y cambiar la contraseña revoca el pendiente. Cada cuenta admite 3 cada 15 minutos. Usarlo cierra todas las sesiones, pero no levanta un bloqueo por intentos fallidos.
 
+### Conversaciones, incidencias y atención
+
+Cada persona del cliente tiene una conversación. Al reportar un problema se crea en ella una incidencia, que espera en una bandeja común hasta que un técnico la acepta.
+
+| Endpoint | Función |
+|---|---|
+| `GET /conversations` | La propia. Un jefe ve también las de sus trabajadores y un administrador, las de sus clientes. Los técnicos no tienen acceso |
+| `GET`, `POST /conversations/{id}/messages` | Leer toda la conversación o, solo su dueño, escribir fuera de una incidencia. Los técnicos no ven esos mensajes |
+| `GET /incidents/rucs` | RUC que se pueden elegir al reportar |
+| `POST /incidents` | Reportar un problema y pedir un técnico |
+| `GET /incidents`, `GET /incidents/{id}` | Consultar las que corresponden a cada persona |
+| `PATCH /incidents/{id}` | Corregir el título (técnico responsable o administrador) |
+| `GET`, `POST /incidents/{id}/messages` | Leer los mensajes de una incidencia o escribir en ella |
+| `POST /incidents/{id}/attention-request` | «Hablar con un técnico» |
+| `GET /attention/tray` | La bandeja: solo el número de cada incidencia y desde cuándo espera |
+| `POST /incidents/{id}/accept` | Aceptarla. Gana la primera persona |
+| `GET /attention/pending` | Reservas y derivaciones que esperan mi respuesta |
+| `GET /attention/technicians` | Técnicos a los que se puede asignar o derivar |
+| `POST /incidents/{id}/assignment`, `/assignment/cancel` y `/assignment/reject` | El administrador la reserva para un técnico o cancela la reserva; el técnico puede rechazarla |
+| `POST /incidents/{id}/transfer`, `/transfer/accept`, `/transfer/reject` y `/transfer/cancel` | Proponerla a otro técnico, que acepta o rechaza |
+| `POST /incidents/{id}/interventions` | Anotar un trabajo hecho fuera del chat |
+| `PUT /incidents/{id}/priority` | Fijar la prioridad, con su motivo |
+| `GET /incidents/{id}/affected-person`, `/assignments` y `/events` | Datos de la persona, quién la atendió y el historial interno (solo personal de soporte) |
+| `POST /incidents/{id}/resolve` | Darla por resuelta |
+| `POST /incidents/{id}/confirm` y `/continue` | El cliente confirma, con 1 a 5 estrellas, o indica que el problema continúa |
+| `POST /incidents/{id}/reopen` | Reabrirla si se cerró por falta de confirmación |
+| `GET /notifications` y `/notifications/unread` | Avisos propios y cuántos quedan sin leer |
+| `POST /notifications/read` y `/notifications/{id}/read` | Marcar todos como leídos, o uno |
+
+El cliente ve otros nombres de estado, y nunca la prioridad, el responsable ni el historial interno:
+
+| Personal de soporte | Cliente | Significado |
+|---|---|---|
+| `ABIERTA` | `PENDIENTE` | Espera a un técnico |
+| `EN_ATENCION` | `ATENDIDO` | Tiene un responsable |
+| `RESUELTA` | `POR_CONFIRMAR` | El cliente tiene 48 horas para responder. Después se cierra por falta de confirmación |
+| `CERRADA` | `CERRADA` | Solo se puede reabrir si nadie la confirmó. Su técnico tiene entonces 2 horas para responder o vuelve a la bandeja |
+
+**Suspensión.** Al desactivar un RUC o un cliente, sus incidencias sin cerrar quedan suspendidas: se pueden leer, pero no cambiar. Lo que se rechaza por ese motivo responde `409` `INCIDENCIA_SUSPENDIDA` o, si lo inactivo es el cliente, `REGISTRO_INACTIVO`; `/accept` responde `INCIDENCIA_NO_DISPONIBLE`. Otros rechazos pueden ir antes, como `YA_NO_PENDIENTE`, si la reserva o la derivación indicada ya terminó, o `TECNICO_NO_DISPONIBLE`, si el técnico elegido no existe o no está activo. Al reactivarlo recuperan su estado, con los plazos completos. Al desactivar a un técnico, lo que atendía vuelve a la bandeja.
+
+Las aplicaciones deben tener en cuenta que:
+
+- **Repetir un envío no lo duplica** si lleva el mismo `identificador_envio`, un UUID que genera la aplicación para cada mensaje, reporte o solución. Hay que repetirlo si no llega respuesta o si llega un `500` o un `503`.
+- **`409` `POSIBLES_DUPLICADOS`** al reportar enumera otras incidencias sin cerrar de esa persona con ese RUC. Si es un problema distinto, se envía otra vez con `"confirma_nueva": true`.
+- **Al responder se indica a qué**, con el dato tal como se recibió: `fecha_resolucion` al confirmar o continuar, `fecha_cierre` al reabrir, y `oferta_id` al rechazar o cancelar una reserva y al aceptar, rechazar o cancelar una derivación. Así, una respuesta atrasada no vale para algo posterior. `/accept` no lleva ese dato: acepta la incidencia si está en la bandeja o si la reserva vigente es para quien la pide.
+- **`503` `CUENTA_OCUPADA`** significa que otra operación usa lo mismo. No se guardó nada de lo pedido y se puede repetir.
+- **`X-Segundo-Plano: 1`** debe acompañar a las consultas automáticas, como buscar mensajes nuevos: no cuentan como actividad y no alargan la sesión.
+- **Los mensajes** se piden por tramos con `antes_de`, `despues_de` y `limite` (50 por defecto y 100 como máximo). `hay_mas` indica si quedan más.
+
 Los errores incluyen un `codigo` fijo, como `CREDENCIALES_INVALIDAS`, `SESION_INVALIDA` o `CONTRASENA_TEMPORAL`, y nunca repiten los datos enviados. Con `DATOS_INVALIDOS`, `errores` indica cada campo y, si es un texto, qué regla no cumple. Un registro de otra empresa y uno inexistente reciben la misma respuesta: `SIN_AUTORIZACION`.
 
 Si `/docs` responde `404`, comprueba que exista `.env` y que `DOCS_ENABLED` sea `true`; después, reinicia la API.
+
+### Aplicar los plazos vencidos
+
+```
+python -m scripts.procesar_plazos
+```
+
+Cierra las incidencias que nadie confirmó y devuelve a la bandeja las reabiertas sin respuesta. Debe ejecutarse cada poco tiempo, por ejemplo cada minuto, en la base indicada en la configuración. Se puede repetir sin problema y no admite argumentos. Los plazos se cumplen a su hora aunque se retrase, porque la API también los aplica al consultar; el programa hace que los avisos lleguen aunque nadie la esté usando.
 
 ## 5. Migraciones
 
@@ -275,6 +339,8 @@ La migración `6986b7ea07e2` retira al usuario de la aplicación los permisos pa
 
 - PostgreSQL tampoco permite borrar proveedoras ni usuarios, porque para hacerlo necesitaría esos permisos. En esta aplicación se desactivan; no se borran.
 - No es una protección absoluta: ese usuario es el propietario de la tabla y podría devolverse los permisos o eliminarla. Impedirlo exige usar un usuario para las migraciones y otro para la aplicación, algo que se debe decidir antes de desplegar.
+
+La migración `5d910ffb14e5` hace lo mismo con los mensajes, el historial de las incidencias y las evaluaciones. Las conversaciones, las incidencias, sus solicitudes, asignaciones y derivaciones cambian de estado, pero tampoco se pueden borrar.
 
 ### Permisos por rol
 
@@ -384,6 +450,8 @@ Para que un fallo no muestre la contraseña de `.env.test`, las pruebas desactiv
 | `access_matrix.py` | Tabla con lo que puede hacer cada rol en cada endpoint, y un escenario con dos proveedoras ficticias |
 | `test_isolation_api.py` | Nadie ve, cuenta ni cambia lo que está fuera de su alcance |
 | `test_role_access_api.py` | Cada permiso por separado, los límites de cada rol y las cuentas suspendidas |
+| `test_full_journey.py` | Una incidencia de principio a fin, en dos proveedoras a la vez y con los cuatro roles |
+| `test_many_at_once.py` | Varias personas y el programa de los plazos trabajando a la vez sobre las mismas incidencias |
 
 **Al añadir un endpoint con datos de una proveedora**, una prueba falla hasta que figure en la tabla `ACCESS`. Escribe allí quién puede usarlo según los requisitos aprobados, no según lo que haga el código: si se copiara de él, un error parecería correcto. Si recibe datos, añade también una petición de ejemplo en `World.request`.
 
@@ -430,9 +498,11 @@ backend/
 │   ├── core/tokens.py     # Tokens firmados de acceso y de renovación
 │   ├── db/base.py         # Clase base de los modelos y nombres de las restricciones
 │   ├── db/session.py      # Motor y sesiones de SQLAlchemy, en UTC
-│   ├── models/            # Tablas: organizaciones, usuarios, acceso, permisos y auditoría
-│   ├── services/          # Operaciones: autenticación, recuperación, sesiones, organizaciones, cuentas, permisos, auditoría e inicialización
+│   ├── models/            # Tablas: organizaciones, usuarios, acceso, permisos, auditoría e incidencias
+│   ├── services/          # Operaciones: autenticación, recuperación, sesiones, organizaciones, cuentas, incidencias, atención, avisos, permisos, auditoría e inicialización
 │   ├── services/fields.py # Limpieza y validación de los textos
+│   ├── services/deadlines.py # Plazos de 48 y 2 horas
+│   ├── services/suspension.py # Incidencias suspendidas y técnicos desactivados
 │   ├── services/changes.py # Cambios con permiso, reserva y auditoría
 │   ├── services/reservations.py # Turnos para operaciones simultáneas
 │   ├── api/auth.py        # Endpoints de autenticación
@@ -440,13 +510,17 @@ backend/
 │   ├── api/permissions.py # Endpoints de los permisos por rol
 │   ├── api/organizations.py # Endpoints de clientes, RUC y direcciones
 │   ├── api/users.py       # Endpoints de cuentas y direcciones asignadas
+│   ├── api/incidents.py   # Endpoints de conversaciones, incidencias y mensajes
+│   ├── api/attention.py   # Endpoints de la bandeja, reservas, derivaciones e intervenciones
+│   ├── api/resolution.py  # Endpoints para resolver, confirmar y reabrir
+│   ├── api/notifications.py # Endpoints de los avisos
 │   ├── api/hashing.py     # Hilos propios para calcular contraseñas
 │   ├── api/pages.py       # Identificadores y listas por páginas
 │   ├── api/security.py    # Identificación, origen de la petición y cookie
 │   ├── api/errors.py      # Respuestas de error sin datos sensibles
 │   └── api/health.py      # Endpoint /health
 ├── migrations/            # Alembic; las migraciones están en versions/
-├── scripts/               # Tareas manuales: crear la primera proveedora y recuperar a su administrador
+├── scripts/               # Crear la primera proveedora, recuperar a su administrador y aplicar los plazos
 ├── tests/                 # Pruebas automatizadas
 ├── .env.example           # Plantilla para desarrollo
 ├── .env.test.example      # Plantilla para pruebas

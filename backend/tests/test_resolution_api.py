@@ -87,8 +87,8 @@ def see(who, incident_id):
     return answer.json()
 
 
-def let_pass(db, elapsed):
-    """Como si todo hubiera ocurrido antes. No se espera de verdad."""
+def let_pass(db, elapsed, incident_id=None):
+    """Como si todo, o solo esa incidencia, hubiera ocurrido antes. No se espera."""
     columns = {
         "incidencia": (
             "fecha_creacion",
@@ -103,7 +103,9 @@ def let_pass(db, elapsed):
     }
     for table, names in columns.items():
         changes = ", ".join(f"{name} = {name} - :t" for name in names)
-        update(db, f"UPDATE {table} SET {changes}", t=elapsed)
+        key = "id" if table == "incidencia" else "incidencia_id"
+        which = f"{key} = {incident_id}" if incident_id else "true"
+        update(db, f"UPDATE {table} SET {changes} WHERE {which}", t=elapsed)
 
 
 # --- Resolver ---
